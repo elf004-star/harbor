@@ -39,6 +39,7 @@ const amount = bytes => units(bytes).join(' ');
 const dateText = time => new Date(time).toLocaleString('zh-CN', {month:'2-digit', day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
 const total = (list, key) => list.reduce((sum,d) => sum + d[key], 0);
 let state, editing, tab = 'online', order = '', ascending = false, toastTimer;
+let addressPreview = null, addressRequest = 0, deviceSaveRequest = null;
 let slotDraft = null, slotRequest = 0, slotPreviewRequest = 0, slotSaveRequest = null;
 const historyPoints = [];
 const rows = new Map();
@@ -165,7 +166,7 @@ function renderList() {
     detail.textContent = !d.online ? dateText(d.last) + ' 离线' : [status,d.ip || '正在获取 IP'].filter(Boolean).join(' · ');
     if (d.fixedIp) {
       const label = reservationState(d);
-      detail.textContent += ' · ' + (d.online ? label : '固定 ' + d.fixedIp);
+      detail.textContent += ' · ' + label;
       detail.classList.toggle('conflict',!!d.addressIssue);
       identity.title += '\n固定 IP ' + d.fixedIp + ' · ' + label;
     }
@@ -220,11 +221,14 @@ function render(data) {
     btn.textContent = btn.dataset.tab === 'online' ? '在线 ' + n : '离线 ' + (data.devices.length-n);
   }
   renderList();
-  if ($('deviceDialog').open) {
+  const deviceReply = data.deviceSaveRequest != null;
+  const currentDeviceSave = deviceReply && $('deviceDialog').open && data.deviceSaveRequest === deviceSaveRequest;
+  if (currentDeviceSave) deviceSaveRequest = null;
+  if ($('deviceDialog').open && !(currentDeviceSave && data.message === '已保存')) {
     const current = data.devices.find(d => d.key === editing);
     if (current) {
       updateDeviceUsage(current);
-      previewAddress(current);
+      refreshAddress(current, !data.sample);
     }
   }
   const settingsOpen = $('settingsDialog').open;
@@ -233,9 +237,10 @@ function render(data) {
   if (currentSave) slotSaveRequest = null;
   if (settingsOpen && slotsChanged && !(currentSave && data.message === '已保存')) requestSlotPreview();
   else if (currentSave) renderSlotControls();
-  if (data.message && (!slotReply || currentSave)) {
+  if (data.message && (!slotReply || currentSave) && (!deviceReply || currentDeviceSave)) {
     if (data.message === '已保存') {
-      document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
+      if (currentDeviceSave) $('deviceDialog').close();
+      if (currentSave) $('settingsDialog').close();
       showToast(data.live ? '设置已保存' : '设置已保存，等待计量服务就绪');
     } else {
       const open = document.querySelector('dialog[open]');
@@ -290,50 +295,63 @@ for (const group of ['priorityChoice','speedChoice']) {
   };
 }
 function reservationState(d) {
-  if (!d.fixedIp) return '自动分配';
-  if (d.addressIssue) return d.addressIssue.includes('冲突') ? '地址冲突' : '待检查';
-  if (!d.online) return '待连接';
-  if (!state.live) return '待生效';
-  return d.fixedIp === d.ip ? '已匹配' : '待续租';
+  return {
+    automatic:'自动分配', offline:'待连接', matched:'已匹配', renew:'待续租', unconfirmed:'待确认',
+    conflict:'地址冲突', held:'暂不可分配', network:'等待热点网络', outside:'不在当前热点网段', invalid:'待检查'
+  }[d.fixedIpState];
 }
-function ipv4(value) {
-  const octets = value.split('.');
-  if (octets.length !== 4 || octets.some(part => !/^(0|[1-9]\d{0,2})$/.test(part) || +part > 255)) return null;
-  return octets.reduce((n,part) => n * 256 + Number(part),0);
-}
-function addressError(d, value) {
-  if (!state.gateway || !state.mask) return '请开启热点，等网卡就绪后再设置固定 IP。';
-  const address = ipv4(value), gateway = ipv4(state.gateway), mask = ipv4(state.mask);
-  if (address === null) return '请输入完整的 IPv4 地址。';
-  if (address === gateway) return '该地址是热点网关，请换一个地址。';
-  const network = (gateway & mask) >>> 0;
-  const broadcast = network + 0xffffffff - mask;
-  if (address <= network || address >= broadcast) return '请选择热点网段内可用的主机地址，网关为 ' + state.gateway + '。';
-  const conflict = state.devices.find(other => other.key !== d.key &&
-    (other.fixedIp === value || (other.online && other.ip === value)));
-  if (conflict) return '该地址已由「' + nameOf(conflict) + '」使用或保留。';
-  return value === d.fixedIp ? d.addressIssue : '';
-}
-function previewAddress(d) {
+
+function refreshAddress(d, refresh = false) {
   const on = $('fixedToggle').checked;
   const value = $('fixedIp').value.trim();
-  const error = on ? addressError(d,value) : '';
+  if (!on || !value || value === d.fixedIp) addressPreview = null;
+  else {
+    if (addressPreview?.value !== value) addressPreview = {value, result:null};
+    else if (!refresh) {
+      renderAddress(d);
+      return;
+    }
+    addressPreview.request = ++addressRequest;
+    post('previewFixedIp',{key:d.key, fixedIp:value, request:addressPreview.request});
+  }
+  renderAddress(d);
+}
+
+function receiveAddressPreview(data) {
+  if (!$('deviceDialog').open || !addressPreview || data.request !== addressPreview.request ||
+    data.key !== editing || data.address !== $('fixedIp').value.trim() || !$('fixedToggle').checked) return;
+  addressPreview.result = data;
+  const d = state.devices.find(device => device.key === editing);
+  if (d) renderAddress(d);
+}
+
+function renderAddress(d) {
+  const on = $('fixedToggle').checked;
+  const value = $('fixedIp').value.trim();
+  const unchanged = value === d.fixedIp && !!value;
+  const result = addressPreview?.result;
+  const error = !on ? '' : !value ? '请输入完整的 IPv4 地址' : unchanged ? d.addressIssue : result?.issue;
+  const draftStatus = {
+    Reserved:'地址冲突', Neighbor:'地址冲突', Offer:'暂不可分配', Lease:'暂不可分配', Declined:'暂不可分配',
+    NetworkUnavailable:'等待热点网络', OutsideSubnet:'不在当前热点网段', None:'待保存'
+  };
+  const status = !on ? '自动分配' : unchanged ? reservationState(d) :
+    !value ? '待输入' : result ? draftStatus[result.reason] || '待检查' : '正在检查';
   $('ipOptions').hidden = !on;
   $('fixedIp').disabled = !on;
-  $('useCurrent').disabled = !d.online || !d.ip;
-  $('saveDevice').disabled = !!error && (!value || value !== d.fixedIp);
+  $('useCurrent').disabled = !d.currentIp;
+  $('saveDevice').disabled = deviceSaveRequest !== null || (on && !unchanged && (!value || result?.reason !== 'None'));
   $('ipHint').classList.toggle('invalid',!!error);
-  const status = !on ? '自动分配' : value === d.fixedIp ? reservationState(d) : '待保存';
   text('ipStatus',status);
-  text('ipHint',error || (value === d.ip && d.online ?
-    '面板运行时，按此设备的 MAC 地址保留当前 IP。' :
-    '设备需自动获取 IP。保存后，重连热点或等待 DHCP 续租。'));
+  text('ipHint',error || (status === '已匹配' ? '已确认设备正在使用固定 IP。' :
+    (status === '待续租' || status === '待保存') && !state.live ? '等待驱动就绪后，重连热点或等待 DHCP 续租。' :
+    status === '待续租' || status === '待保存' ? '设备需自动获取 IP。重连热点或等待 DHCP 续租。' : ''));
 }
 function editAddress(useCurrent) {
   const d = state.devices.find(device => device.key === editing);
   if (!d) return;
-  if (useCurrent && d.online) $('fixedIp').value = d.ip;
-  previewAddress(d);
+  if (useCurrent && d.currentIp) $('fixedIp').value = d.currentIp;
+  refreshAddress(d);
 }
 $('fixedToggle').onchange = () => {
   editAddress(false);
@@ -349,6 +367,8 @@ function manage(key) {
   const d = state.devices.find(d => d.key === key);
   if (!d) return;
   editing = key;
+  addressPreview = null;
+  deviceSaveRequest = null;
   const type = deviceType(d);
   $('deviceIcon').className = 'tile ' + type;
   $('deviceIcon').innerHTML = icon(type);
@@ -356,8 +376,8 @@ function manage(key) {
   updateDeviceUsage(d);
   $('alias').value = d.alias;
   $('fixedToggle').checked = !!d.fixedIp;
-  $('fixedIp').value = d.fixedIp || d.ip || '';
-  previewAddress(d);
+  $('fixedIp').value = d.fixedIp || d.currentIp || '';
+  refreshAddress(d);
   $('speed').value = d.limit > 0 ? d.limit/1000 : 5;
   choose('speedChoice',Math.sign(d.limit));
   choose('priorityChoice',d.priority);
@@ -369,7 +389,10 @@ $('deviceForm').onsubmit = e => {
   const limit = choice === 1 ? Math.round($('speed').valueAsNumber * 1000) : choice;
   if ($('saveDevice').disabled) return;
   const fixedIp = $('fixedToggle').checked ? $('fixedIp').value.trim() : '';
-  post('device',{key:editing,alias:$('alias').value.trim(),fixedIp,limit,priority:Number($('priorityChoice').dataset.choice)});
+  deviceSaveRequest = ++addressRequest;
+  $('saveDevice').disabled = true;
+  post('device',{key:editing,alias:$('alias').value.trim(),fixedIp,limit,
+    priority:Number($('priorityChoice').dataset.choice),request:deviceSaveRequest});
 };
 
 function slotNumber() {
@@ -444,5 +467,6 @@ document.querySelectorAll('dialog').forEach(dialog => {
 });
 window.chrome.webview.addEventListener('message',e => {
   if (e.data.type === 'slotsPreview') renderSlotPreview(e.data);
+  else if (e.data.type === 'fixedIpPreview') receiveAddressPreview(e.data);
   else render(e.data);
 });

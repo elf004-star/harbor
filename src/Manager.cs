@@ -63,7 +63,10 @@ namespace Harbor
         readonly ObservedClients observed = new ObservedClients();
         Hotspot hotspot;
         PacketFilter filter;
-        LeaseBook leases = new LeaseBook();
+        readonly FixedAddresses addresses;
+        readonly Dhcp dhcp;
+        string sessionAdapter;
+        AddressPool sessionPool;
         Rules rules;
         string problem = "", saveError = "";
         long lastSample, lastSave, retry;
@@ -73,23 +76,70 @@ namespace Harbor
         internal Rules CurrentRules { get { return rules; } }
         public static long Now { get { return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(); } }
 
-        public Manager(string directory)
+        public Manager(string directory, Func<long> leaseClock = null)
         {
             path = Path.Combine(directory, "devices.json");
             history = File.Exists(path) ? json.Deserialize<History>(File.ReadAllText(path)) : new History();
             if (history == null || history.Devices == null) throw new InvalidDataException("设备记录损坏");
+            addresses = new FixedAddresses(new LeaseBook(leaseClock));
+            dhcp = new Dhcp(addresses, observed);
+            foreach (Device d in history.Devices) addresses.Reserve(d.Key, d.FixedIp);
             rules = new Rules(new Dictionary<long, Lane>(), null, observed);
             seats = SeatAllocation.Calculate(history.Devices, history.Slots, SlotCapacity);
         }
 
         public void Sync(Hotspot current, string error)
         {
-            if (current != null && current.Pool != null && hotspot != null && hotspot.Pool != null &&
-                (current.Pool.Gateway != hotspot.Pool.Gateway || current.Pool.Mask != hotspot.Pool.Mask))
-                leases = new LeaseBook();
-            hotspot = current;
             problem = error;
             long time = Now;
+            string id = current != null && current.On && current.Adapter != null ? current.Adapter.Id : null;
+            if (filter != null && (filter.AdapterId != id || filter.Error != null))
+            {
+                if (filter.Error != null)
+                {
+                    problem = filter.Error;
+                    retry = time + 5000;
+                }
+                filter.Dispose();
+                filter = null;
+            }
+            lock (addresses)
+            {
+                UpdateAddressSession(current, id);
+                UpdatePeers(current, time);
+                UpdateRules();
+            }
+            if (current != null && current.On && id == null)
+                problem = "无法确认热点网卡，请检查 Windows 移动热点的网络共享";
+            if (id != null && filter == null && time >= retry)
+            {
+                try { filter = new PacketFilter(id, rules); }
+                catch (Exception ex) { problem = ex.Message; retry = time + 5000; }
+            }
+            if (id != null && filter == null && String.IsNullOrEmpty(problem))
+                problem = "正在重试连接流量驱动";
+        }
+
+        void UpdateAddressSession(Hotspot current, string id)
+        {
+            var pool = current != null && current.On ? current.Pool : null;
+            if ((current != null && !current.On) || (id != null && sessionAdapter != null && id != sessionAdapter) ||
+                (pool != null && sessionPool != null &&
+                    (pool.Gateway != sessionPool.Gateway || pool.Mask != sessionPool.Mask)))
+            {
+                addresses.Leases.Clear();
+                observed.Clear();
+                sessionAdapter = null;
+                sessionPool = null;
+            }
+            if (id != null) sessionAdapter = id;
+            if (pool != null) sessionPool = pool;
+            hotspot = current;
+            addresses.Pool = pool;
+        }
+
+        void UpdatePeers(Hotspot current, long time)
+        {
             var online = new HashSet<long>();
             if (current != null && current.On)
             {
@@ -115,39 +165,18 @@ namespace Harbor
                     {
                         // ICS can retain the old address until its lease expires.
                         // Prefer the address confirmed by local neighbour discovery.
-                        uint granted = leases.Lookup(peer.Key, false);
                         uint configured = AddressPool.Parse(device.FixedIp);
                         if (current.Pool.Matches(configured, peer.Key)) device.Ip = device.FixedIp;
-                        else if (current.Pool.Matches(granted, peer.Key)) device.Ip = AddressPool.Format(granted);
-                        current.Pool.Observe(AddressPool.Parse(device.Ip), peer.Key);
+                        else
+                        {
+                            uint[] confirmed = addresses.Confirmed(device.Key, true);
+                            if (confirmed.Length == 1) device.Ip = AddressPool.Format(confirmed[0]);
+                        }
                     }
                 }
             }
             foreach (Device d in history.Devices)
                 if (!online.Contains(d.Key)) d.Online = false;
-
-            if (current != null && current.On && current.Adapter == null)
-                problem = "无法确认热点网卡，请检查 Windows 移动热点的网络共享";
-            UpdateRules();
-            string id = current == null || current.Adapter == null ? null : current.Adapter.Id;
-            if (filter != null && (filter.AdapterId != id || filter.Error != null))
-            {
-                if (filter.Error != null)
-                {
-                    problem = filter.Error;
-                    retry = time + 5000;
-                }
-                filter.Dispose();
-                filter = null;
-                observed.Clear();
-            }
-            if (id != null && filter == null && time >= retry)
-            {
-                try { filter = new PacketFilter(id, rules); }
-                catch (Exception ex) { problem = ex.Message; retry = time + 5000; }
-            }
-            if (id != null && filter == null && String.IsNullOrEmpty(problem))
-                problem = "正在重试连接流量驱动";
         }
 
         void UpdateRules()
@@ -162,31 +191,9 @@ namespace Harbor
                 if (d.Lane == null || d.Lane.Kbps != kbps) d.Lane = new Lane(d.Meter, kbps);
                 map.Add(d.Key, d.Lane);
             }
-            var reservations = new Dictionary<long, uint>();
-            if (hotspot != null && hotspot.On && hotspot.Pool != null)
-            {
-                foreach (Device d in history.Devices)
-                {
-                    uint ip = AddressPool.Parse(d.FixedIp);
-                    if (hotspot.Pool.Usable(ip)) reservations.Add(d.Key, ip);
-                }
-            }
-            var dhcp = reservations.Count == 0 ? null : new Dhcp(hotspot.Pool, leases, reservations, observed);
-            rules = new Rules(map, dhcp, observed);
+            // Track Windows Offers even before the first reservation is saved.
+            rules = new Rules(map, addresses.Pool == null ? null : dhcp, observed);
             if (filter != null) filter.Update(rules);
-        }
-
-        string AddressIssue(long key, string address)
-        {
-            if (String.IsNullOrEmpty(address)) return "";
-            if (hotspot == null || !hotspot.On || hotspot.Pool == null) return "等待热点网络就绪";
-            uint ip = AddressPool.Parse(address);
-            if (ip == 0) return "请输入完整的 IPv4 地址";
-            if (ip == hotspot.Pool.Gateway) return "该地址是热点网关";
-            if (!hotspot.Pool.Usable(ip)) return "请选择热点网段内可用的主机地址";
-            if (history.Devices.Any(d => d.Key != key && d.FixedIp == address)) return "该 IP 已为其他设备保留";
-            if (hotspot.Pool.Busy(ip, key) || leases.Busy(ip, key)) return "该 IP 已被占用或发生冲突";
-            return "";
         }
 
         int SlotSetting(Edit edit)
@@ -202,6 +209,17 @@ namespace Harbor
             return json.Serialize(new {
                 type = "slotsPreview", request = edit.request, slotRevision = slotRevision,
                 slots = preview.Effective, granted = preview.Granted, waiting = preview.Waiting
+            });
+        }
+
+        public string PreviewFixedIp(Edit edit)
+        {
+            string value = (edit.fixedIp ?? "").Trim();
+            AddressIssue issue;
+            lock (addresses) issue = addresses.Check(edit.key, value);
+            return json.Serialize(new {
+                type = "fixedIpPreview", request = edit.request, key = edit.key, address = value,
+                reason = issue.ToString(), issue = FixedAddresses.Explain(issue)
             });
         }
 
@@ -224,30 +242,36 @@ namespace Harbor
                     !edit.priority.HasValue || edit.priority < 0 || edit.priority > 2 ||
                     !edit.limit.HasValue || edit.limit < -1 || edit.limit > 10000000)
                     throw new ArgumentException("请检查设备备注、优先级和限速值");
-                string alias = device.Alias, fixedIp = device.FixedIp;
-                string proposed = (edit.fixedIp ?? fixedIp).Trim();
-                if (proposed != fixedIp)
-                {
-                    string issue = AddressIssue(device.Key, proposed);
-                    if (issue != "") throw new ArgumentException(issue);
-                }
-                device.FixedIp = proposed;
-                int priority = device.Priority, limit = device.Limit;
-                device.Alias = edit.alias.Trim();
-                device.Limit = edit.limit.Value;
-                device.Priority = edit.priority.Value;
-                try { Save(); }
-                catch
-                {
-                    device.Alias = alias;
-                    device.FixedIp = fixedIp;
-                    device.Priority = priority;
-                    device.Limit = limit;
-                    throw;
-                }
+                lock (addresses) SaveDevice(device, edit);
             }
             else throw new ArgumentException("未知操作");
             UpdateRules();
+        }
+
+        void SaveDevice(Device device, Edit edit)
+        {
+            string alias = device.Alias, fixedIp = device.FixedIp;
+            string proposed = (edit.fixedIp ?? fixedIp ?? "").Trim();
+            if (proposed != (fixedIp ?? ""))
+            {
+                var issue = addresses.Check(device.Key, proposed);
+                if (issue != AddressIssue.None) throw new ArgumentException(FixedAddresses.Explain(issue));
+            }
+            device.FixedIp = proposed;
+            int priority = device.Priority, limit = device.Limit;
+            device.Alias = edit.alias.Trim();
+            device.Limit = edit.limit.Value;
+            device.Priority = edit.priority.Value;
+            try { Save(); }
+            catch
+            {
+                device.Alias = alias;
+                device.FixedIp = fixedIp;
+                device.Priority = priority;
+                device.Limit = limit;
+                throw;
+            }
+            addresses.Reserve(device.Key, proposed);
         }
 
         public void Tick()
@@ -282,20 +306,30 @@ namespace Harbor
             catch (Exception ex) { saveError = "保存失败 · " + ex.Message; }
         }
 
-        public string Snapshot(bool sample, string message, int? slotSaveRequest = null)
+        public string Snapshot(bool sample, string message, int? slotSaveRequest = null, int? deviceSaveRequest = null)
         {
             bool on = hotspot != null && hotspot.On;
             bool live = on && filter != null && filter.Running && rules.Control == filter.Controlling;
-            var devices = history.Devices.Select(d => new {
-                key = d.Key, mac = Peer.Address(d.Key), name = d.Name, alias = d.Alias,
-                ip = d.Ip, online = d.Online, last = d.LastSeen, arrival = d.Arrival,
-                fixedIp = d.FixedIp, addressIssue = AddressIssue(d.Key, d.FixedIp),
-                down = d.Down, up = d.Up, today = d.TodayDown + d.TodayUp,
-                rx = d.Online && live ? d.Rx : 0, tx = d.Online && live ? d.Tx : 0,
-                limit = d.Limit, priority = d.Priority,
-                state = !d.Online ? "offline" : !live ? "pending" : d.Limit == 0 ? "paused"
-                    : seats.Granted.Contains(d.Key) ? "active" : "waiting"
-            }).ToArray();
+            object[] devices;
+            lock (addresses)
+            {
+                devices = history.Devices.Select(d => {
+                    var issue = addresses.Check(d.Key, d.FixedIp);
+                    var confirmed = addresses.Confirmed(d.Key, d.Online);
+                    return new {
+                        key = d.Key, mac = Peer.Address(d.Key), name = d.Name, alias = d.Alias,
+                        ip = d.Ip, online = d.Online, last = d.LastSeen, arrival = d.Arrival,
+                        fixedIp = d.FixedIp, addressIssue = FixedAddresses.Explain(issue), addressReason = issue.ToString(),
+                        fixedIpState = addresses.Status(d, confirmed, issue),
+                        currentIp = confirmed.Length == 1 ? AddressPool.Format(confirmed[0]) : "",
+                        down = d.Down, up = d.Up, today = d.TodayDown + d.TodayUp,
+                        rx = d.Online && live ? d.Rx : 0, tx = d.Online && live ? d.Tx : 0,
+                        limit = d.Limit, priority = d.Priority,
+                        state = !d.Online ? "offline" : !live ? "pending" : d.Limit == 0 ? "paused"
+                            : seats.Granted.Contains(d.Key) ? "active" : "waiting"
+                    };
+                }).ToArray();
+            }
             return json.Serialize(new {
                 on = on, live = live, sample = sample, message = message,
                 gateway = on && hotspot.Pool != null ? AddressPool.Format(hotspot.Pool.Gateway) : "",
@@ -303,7 +337,7 @@ namespace Harbor
                 issue = !String.IsNullOrEmpty(problem) ? problem : saveError,
                 ssid = on ? hotspot.Ssid : "", capacity = hotspot == null ? 0 : hotspot.Capacity,
                 slots = seats.Effective, slotSetting = history.Slots, slotCapacity = SlotCapacity,
-                slotRevision = slotRevision, slotSaveRequest = slotSaveRequest,
+                slotRevision = slotRevision, slotSaveRequest = slotSaveRequest, deviceSaveRequest = deviceSaveRequest,
                 granted = seats.Granted, waiting = seats.Waiting,
                 devices = devices, since = history.Since, time = Now
             });

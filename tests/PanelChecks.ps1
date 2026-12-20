@@ -106,6 +106,33 @@ $checks = @'
     snapshot(8,3,10);
     expect(take('previewSlots').followCapacity === true && el('seats').textContent === '8', 'Follow draft did not grow with capacity');
 
+    el('settingsDialog').close();
+    el('devices').firstElementChild.click();
+    el('fixedToggle').click();
+    const candidate = el('fixedIp');
+    const typeAddress = value => {
+      candidate.value = value;
+      candidate.dispatchEvent(new Event('input'));
+      return take('previewFixedIp');
+    };
+    const previousIp = typeAddress('192.0.2.10');
+    const currentIp = typeAddress('192.0.2.11');
+    const ipReply = (draft, reason, message) => send({
+      type: 'fixedIpPreview', request: draft.request, key: draft.key, address: draft.fixedIp,
+      reason, issue: message
+    });
+    ipReply(currentIp, 'None', '');
+    ipReply(previousIp, 'Reserved', 'Another device reserved the previous address');
+    expect(!el('saveDevice').disabled && !el('ipHint').textContent.includes('previous address'),
+      'A stale preflight reply overwrote the current address result');
+    el('alias').value = 'Keep editing';
+    el('saveDevice').click();
+    const deviceSave = take('device');
+    expect(deviceSave.fixedIp === '192.0.2.11', 'Save did not send the preflighted address');
+    snapshot(8,3,10,{ deviceSaveRequest: deviceSave.request, message: 'Save failed: address already offered' });
+    expect(el('deviceDialog').open && candidate.value === '192.0.2.11' && el('alias').value === 'Keep editing' &&
+      el('toast').textContent.includes('already offered'), 'Failed save lost the device draft or its failure message');
+
     document.documentElement.dataset.harborChecks = 'passed';
   } catch (error) {
     document.documentElement.dataset.harborChecksError = error.message;

@@ -583,6 +583,24 @@ namespace Harbor
                     var state = DeviceState(app, 42);
                     Expect((bool)state["online"] && (string)state["ip"] == "192.0.2.3",
                         "Locally observed client did not return to the online list");
+                    Expect((string)state["fixedIpState"] == "unconfirmed" && (string)state["currentIp"] == "",
+                        "A DHCP address in the device snapshot was treated as confirmed");
+                    fake.Pool.Observe(AddressPool.Parse("192.0.2.3"), 42);
+                    app.Sync(fake, "");
+                    state = DeviceState(app, 42);
+                    Expect((string)state["fixedIpState"] == "matched" && (string)state["currentIp"] == "192.0.2.3",
+                        "A neighbor did not confirm the reservation while the driver was unavailable");
+                    fake.Pool.Observe(AddressPool.Parse("192.0.2.4"), 42);
+                    app.Sync(fake, "");
+                    state = DeviceState(app, 42);
+                    Expect((string)state["fixedIpState"] == "matched" && (string)state["currentIp"] == "",
+                        "A matching address among several neighbors was not recognized correctly");
+                    fake.Pool = TestPool();
+                    fake.Pool.Observe(AddressPool.Parse("192.0.2.4"), 42);
+                    app.Sync(fake, "");
+                    state = DeviceState(app, 42);
+                    Expect((string)state["fixedIpState"] == "renew" && (string)state["currentIp"] == "192.0.2.4",
+                        "The unique current address did not indicate that the device needs to renew");
                     Lane lane;
                     Expect(app.CurrentRules.Lanes.TryGetValue(42, out lane) && lane.Kbps == 5000,
                         "Observed client did not receive its traffic lane");
@@ -590,6 +608,196 @@ namespace Harbor
                     app.Sync(fake, "");
                     Expect(!(bool)DeviceState(app, 42)["online"] && !app.CurrentRules.Lanes.ContainsKey(42),
                         "Observed client did not go offline after inactivity");
+                }
+            }
+            finally
+            {
+                File.Delete(Path.Combine(dir, "devices.json"));
+                File.Delete(Path.Combine(dir, "devices.json.tmp"));
+                Directory.Delete(dir);
+            }
+        }
+
+        static void CheckAddressSaveAfterOffer()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "Harbor-" + Guid.NewGuid());
+            Directory.CreateDirectory(dir);
+            const long key = 0x02000000002a;
+            const long other = key + 1;
+            const string address = "192.0.2.100";
+            try
+            {
+                using (var app = new Manager(dir))
+                {
+                    var hotspot = new Hotspot { On = true, Capacity = 8, Pool = TestPool() };
+                    hotspot.Peers.Add(new Peer { Key = key, Name = "", Ip = "" });
+                    app.Sync(hotspot, "");
+                    var edit = DeviceEdit(key, "", 1, -1);
+                    edit.fixedIp = address;
+                    Expect(PreviewReason(app, edit) == "None", "Preflight rejected an available address");
+                    var dhcp = app.CurrentRules.Reservations;
+                    Expect(dhcp != null, "Windows allocations went untracked before the first reservation");
+                    var windows = new Dhcp(hotspot.Pool, new LeaseBook(),
+                        new Dictionary<long, uint> { { other, AddressPool.Parse(address) } });
+                    byte[] offer, reply;
+                    windows.Handle(Client(43, 1, 0, false), false, out offer);
+                    Expect(!dhcp.Handle(offer, true, out reply), "Windows could not allocate an available address");
+                    Expect(PreviewReason(app, edit) == "Offer", "Preflight did not distinguish an Offer from a conflict");
+                    try { app.Change(edit); throw new Exception("Save took an address already offered by Windows"); }
+                    catch (ArgumentException) { }
+                    Expect((string)DeviceState(app, key)["fixedIp"] == "", "Rejected save changed the reservation");
+                    dhcp.Handle(Client(43, 7, 100, true), false, out reply);
+                    app.Change(edit);
+                    Expect(dhcp.Handle(offer, true, out reply), "A packet using prior rules bypassed the saved reservation");
+                }
+            }
+            finally
+            {
+                File.Delete(Path.Combine(dir, "devices.json"));
+                File.Delete(Path.Combine(dir, "devices.json.tmp"));
+                Directory.Delete(dir);
+            }
+        }
+
+        static string PreviewReason(Manager app, Edit edit)
+        {
+            return (string)new JavaScriptSerializer()
+                .Deserialize<Dictionary<string, object>>(app.PreviewFixedIp(edit))["reason"];
+        }
+
+        static void CheckDuplicateReservations()
+        {
+            const long first = 0x02000000002a, second = first + 1;
+            const string address = "192.0.2.254";
+            uint ip = AddressPool.Parse(address);
+            string dir = Path.Combine(Path.GetTempPath(), "Harbor-" + Guid.NewGuid());
+            Directory.CreateDirectory(dir);
+            string file = Path.Combine(dir, "devices.json");
+            try
+            {
+                var json = new JavaScriptSerializer();
+                var old = new History { Devices = new List<Device> {
+                    new Device { Key = first, FixedIp = address }, new Device { Key = second, FixedIp = address }
+                } };
+                File.WriteAllText(file, json.Serialize(old));
+                using (var app = new Manager(dir))
+                {
+                    var hotspot = new Hotspot { On = true, Capacity = 8, Pool = TestPool() };
+                    app.Sync(hotspot, "");
+                    foreach (long key in new[] { first, second })
+                    {
+                        var d = DeviceState(app, key);
+                        Expect((string)d["fixedIpState"] == "conflict" && (string)d["addressReason"] == "Reserved" &&
+                            (string)d["fixedIp"] == address, "Duplicate history did not retain and report both reservations");
+                    }
+                    var service = app.CurrentRules.Reservations;
+                    var windows = new Dhcp(hotspot.Pool, new LeaseBook(),
+                        new Dictionary<long, uint> { { first, ip }, { second + 1, ip - 1 } });
+                    byte[] frame, reply;
+                    windows.Handle(Client(42, 1, 0, false), false, out frame);
+                    Expect(service.Handle(frame, true, out reply), "Windows Offer bypassed the duplicate reservations");
+                    Expect(service.Handle(Client(42, 1, 0, false), false, out reply) &&
+                        AddressPool.Read(reply, 58) != ip, "Temporary allocation reused a duplicate reservation");
+
+                    hotspot.Pool.Observe(ip, first);
+                    app.Sync(hotspot, "");
+                    windows.Handle(Client(42, 3, 254, true), false, out frame);
+                    Expect(!service.Handle(frame, true, out reply), "Confirmed Windows renewal was blocked");
+
+                    var edit = DeviceEdit(second, "rename", 1, -1);
+                    app.Change(edit);
+                    edit.fixedIp = "";
+                    app.Change(edit);
+                    Expect((string)DeviceState(app, first)["fixedIpState"] == "matched",
+                        "Remaining reservation did not recover when the duplicate was cleared");
+                }
+            }
+            finally
+            {
+                File.Delete(file);
+                File.Delete(file + ".tmp");
+                Directory.Delete(dir);
+            }
+        }
+
+        static void CheckReservationLeaseLifetime()
+        {
+            const long first = 0x02000000002a, second = first + 1;
+            const string address = "192.0.2.100";
+            uint ip = AddressPool.Parse(address);
+            long now = Manager.Now;
+            string dir = Path.Combine(Path.GetTempPath(), "Harbor-" + Guid.NewGuid());
+            Directory.CreateDirectory(dir);
+            try
+            {
+                using (var app = new Manager(dir, () => now))
+                {
+                    var hotspot = new Hotspot { On = true, Capacity = 8, Pool = TestPool() };
+                    hotspot.Peers.Add(new Peer { Key = first, Name = "", Ip = "" });
+                    hotspot.Peers.Add(new Peer { Key = second, Name = "", Ip = "" });
+                    app.Sync(hotspot, "");
+                    var edit = DeviceEdit(first, "", 1, -1);
+                    edit.fixedIp = address;
+                    app.Change(edit);
+                    var service = app.CurrentRules.Reservations;
+                    byte[] frame, reply;
+                    Expect(service.Handle(Client(42, 3, 100, false), false, out reply) && reply[284] == 5,
+                        "Could not obtain the lease to protect");
+                    edit.fixedIp = "192.0.2.101";
+                    app.Change(edit);
+                    Expect(service.Handle(Client(42, 1, 0, false), false, out reply) &&
+                        AddressPool.Read(reply, 58) == ip + 1, "Changed reservation was not offered");
+                    edit.fixedIp = "";
+                    app.Change(edit);
+                    edit.key = second;
+                    edit.fixedIp = address;
+                    Expect(PreviewReason(app, edit) == "Lease", "A new Offer or clearing the last reservation erased the old lease");
+                    var windows = new Dhcp(hotspot.Pool, new LeaseBook(),
+                        new Dictionary<long, uint> { { second, ip } });
+                    windows.Handle(Client(43, 1, 0, false), false, out frame);
+                    Expect(service.Handle(frame, true, out reply), "Windows could reassign the protected lease");
+                    app.Sync(null, "temporary failure");
+                    Expect(PreviewReason(app, edit) == "NetworkUnavailable" && !service.Handle(frame, true, out reply),
+                        "Address checks did not pause during a read failure");
+                    app.Sync(hotspot, "");
+                    Expect(PreviewReason(app, edit) == "Lease", "Transient read failure discarded an active lease");
+                    now += 61000;
+                    Expect(PreviewReason(app, edit) == "Lease", "An Offer timeout shortened the old lease");
+                    service.Handle(Client(42, 7, 100, true), false, out reply);
+                    Expect(PreviewReason(app, edit) == "None" && !service.Handle(frame, true, out reply),
+                        "Released lease prevented Windows from allocating the address");
+
+                    service.Handle(Client(43, 4, 100, false), false, out reply);
+                    Expect(PreviewReason(app, edit) == "Declined", "Associated DECLINE did not protect the address");
+                    now += 599999;
+                    Expect(PreviewReason(app, edit) == "Declined", "DECLINE protection ended early");
+                    now++;
+                    Expect(PreviewReason(app, edit) == "None", "DECLINE protection did not end after ten minutes");
+                    service.Handle(Client(43, 4, 100, false), false, out reply);
+                    Expect(PreviewReason(app, edit) == "None", "An unassociated DECLINE held the address");
+
+                    edit.key = first;
+                    app.Change(edit);
+                    service.Handle(Client(42, 3, 100, false), false, out reply);
+                    edit.fixedIp = "";
+                    app.Change(edit);
+                    edit.key = second;
+                    edit.fixedIp = address;
+                    now += 3600000;
+                    Expect(PreviewReason(app, edit) == "None" && !service.Handle(frame, true, out reply),
+                        "Expired lease prevented Windows from allocating the address");
+                    edit.key = first;
+                    Expect(PreviewReason(app, edit) == "Offer", "Fixture expected a new Windows Offer");
+                    app.Sync(new Hotspot { On = false }, "");
+                    app.Sync(hotspot, "");
+                    Expect(PreviewReason(app, edit) == "None", "Confirmed shutdown kept the last session's Offer");
+
+                    service.Handle(frame, true, out reply);
+                    app.Sync(null, "temporary failure");
+                    var changed = new Hotspot { On = true, Capacity = 8, Pool =
+                        new AddressPool(ip + 1, 0xffffff80, hotspot.Pool.Hardware) };
+                    app.Sync(changed, "");
+                    Expect(PreviewReason(app, edit) == "None", "Changed subnet inherited a prior session's Offer");
                 }
             }
             finally
@@ -616,10 +824,16 @@ namespace Harbor
                     app.Change(json.Deserialize<Edit>(@"{""action"":""device"",""key"":42,""alias"":""work"",""priority"":2,""limit"":0}"));
                     app.Change(new Edit { action = "slots", slots = 3 });
                     var edit = new Edit { action = "device", key = 42, alias = "work", priority = 2, limit = 0 };
-                    foreach (var invalid in new[] {"192.0.2.0","192.0.2.1","192.0.2.255","192.0.2.77","192.0.3.8","192.0.2.01","junk"})
+                    var invalid = new Dictionary<string, string> {
+                        { "192.0.2.0", "SubnetBoundary" }, { "192.0.2.1", "Gateway" }, { "192.0.2.255", "SubnetBoundary" },
+                        { "192.0.2.77", "Neighbor" }, { "192.0.3.8", "OutsideSubnet" },
+                        { "192.0.2.01", "InvalidAddress" }, { "junk", "InvalidAddress" }
+                    };
+                    foreach (var pair in invalid)
                     {
-                        edit.fixedIp = invalid;
-                        try { app.Change(edit); throw new Exception("Invalid IP accepted: " + invalid); }
+                        edit.fixedIp = pair.Key;
+                        Expect(PreviewReason(app, edit) == pair.Value, "Preflight gave the wrong reason for " + pair.Key);
+                        try { app.Change(edit); throw new Exception("Invalid IP accepted: " + pair.Key); }
                         catch (ArgumentException) { }
                     }
                     edit.fixedIp = "192.0.2.3";
@@ -676,6 +890,9 @@ namespace Harbor
                 CheckPacing();
                 CheckDhcp();
                 CheckObservedClients();
+                CheckAddressSaveAfterOffer();
+                CheckDuplicateReservations();
+                CheckReservationLeaseLifetime();
                 CheckStorage();
                 Console.WriteLine("Seats, pacing, persistence and device identity passed");
                 return 0;

@@ -196,10 +196,15 @@ namespace Harbor
                 {
                     var message = new byte[length];
                     Marshal.Copy((IntPtr)frame, message, 0, length);
-                    byte[] response;
-                    if (rules.Reservations.Handle(message, down, out response))
+                    // Finish sending the decision before a reservation can be saved.
+                    lock (rules.Reservations.SyncRoot)
                     {
-                        if (response != null) Reply(response);
+                        byte[] response;
+                        if (rules.Reservations.Handle(message, down, out response))
+                        {
+                            if (response != null) Reply(response);
+                        }
+                        else Forward(packet, down);
                         return;
                     }
                 }

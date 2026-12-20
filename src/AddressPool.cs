@@ -66,6 +66,11 @@ namespace Harbor
             return owners.TryGetValue(ip, out owner) && owner == key;
         }
 
+        public uint[] AddressesOf(long key)
+        {
+            return owners.Where(p => p.Value == key).Select(p => p.Key).ToArray();
+        }
+
         public static AddressPool Create(NetworkInterface adapter, UnicastIPAddressInformation local)
         {
             byte[] mac = adapter.GetPhysicalAddress().GetAddressBytes();
@@ -106,59 +111,90 @@ namespace Harbor
         }
     }
 
-    // Shared only for the lifetime of one hotspot. Protect outstanding offers
-    // and leases until Windows has learned the client's new address.
+    // Access is serialized by the fixed IP module's caller. A new Offer must
+    // neither replace an existing lease nor shorten its protection.
     internal sealed class LeaseBook
     {
-        sealed class Lease
+        sealed class Allocation
         {
-            public uint Address;
-            public long Until;
-            public bool Temporary;
+            public long OfferUntil, LeaseUntil;
+            public bool Temporary, Local;
+            public bool Active(long now) { return OfferUntil > now || LeaseUntil > now; }
         }
 
-        readonly Dictionary<long, Lease> leases = new Dictionary<long, Lease>();
+        readonly Dictionary<Tuple<long, uint>, Allocation> allocations =
+            new Dictionary<Tuple<long, uint>, Allocation>();
         readonly Dictionary<uint, long> declined = new Dictionary<uint, long>();
+        readonly Func<long> now;
 
-        public bool Busy(uint address, long key)
+        public LeaseBook(Func<long> now = null)
         {
-            lock (leases)
-            {
-                long until;
-                if (declined.TryGetValue(address, out until) && until > Manager.Now) return true;
-                return leases.Any(p => p.Key != key && p.Value.Address == address && p.Value.Until > Manager.Now);
-            }
+            this.now = now ?? (() => Manager.Now);
         }
 
-        public void Hold(long key, uint address, bool temporary, int seconds)
+        public void Clear()
         {
-            lock (leases)
-            {
-                leases[key] = new Lease { Address = address, Until = Manager.Now + seconds * 1000L, Temporary = temporary };
-                if (leases.Count > 64)
-                    foreach (var old in leases.Where(p => p.Value.Until <= Manager.Now).ToArray()) leases.Remove(old.Key);
-            }
+            allocations.Clear();
+            declined.Clear();
         }
 
-        public uint Lookup(long key, bool temporaryOnly)
+        public AddressIssue Check(uint address, long key)
         {
-            lock (leases)
+            long time = now(), until;
+            if (declined.TryGetValue(address, out until) && until > time) return AddressIssue.Declined;
+            var issue = AddressIssue.None;
+            foreach (var pair in allocations)
             {
-                Lease lease;
-                if (!leases.TryGetValue(key, out lease) || lease.Until <= Manager.Now ||
-                    (temporaryOnly && !lease.Temporary)) return 0;
-                return lease.Address;
+                if (pair.Key.Item1 == key || pair.Key.Item2 != address) continue;
+                if (pair.Value.LeaseUntil > time) return AddressIssue.Lease;
+                if (pair.Value.OfferUntil > time) issue = AddressIssue.Offer;
             }
+            return issue;
+        }
+
+        public void Hold(long key, uint address, bool offer, uint seconds, bool temporary = false, bool local = false)
+        {
+            long time = now();
+            var id = Tuple.Create(key, address);
+            Allocation entry;
+            if (!allocations.TryGetValue(id, out entry)) allocations.Add(id, entry = new Allocation());
+            if (offer) entry.OfferUntil = time + seconds * 1000L;
+            else
+            {
+                entry.OfferUntil = 0;
+                entry.LeaseUntil = time + seconds * 1000L;
+                entry.Local = local;
+            }
+            entry.Temporary = temporary;
+            if (allocations.Count > 64)
+                foreach (var old in allocations.Where(p => !p.Value.Active(time)).ToArray()) allocations.Remove(old.Key);
+        }
+
+        public uint TemporaryFor(long key)
+        {
+            long time = now();
+            return allocations.Where(p => p.Key.Item1 == key && p.Value.Temporary && p.Value.Active(time))
+                .OrderByDescending(p => Math.Max(p.Value.LeaseUntil, p.Value.OfferUntil))
+                .Select(p => p.Key.Item2).FirstOrDefault();
+        }
+
+        public bool LocalLease(long key, uint address)
+        {
+            Allocation entry;
+            return allocations.TryGetValue(Tuple.Create(key, address), out entry) && entry.Local &&
+                entry.LeaseUntil > now();
         }
 
         public void End(long key, uint ip, bool conflict)
         {
-            lock (leases)
-            {
-                if (Lookup(key, false) != ip || ip == 0) return;
-                leases.Remove(key);
-                if (conflict) declined[ip] = Manager.Now + 600000;
-            }
+            var id = Tuple.Create(key, ip);
+            long time = now();
+            Allocation entry;
+            if (!allocations.TryGetValue(id, out entry) || !entry.Active(time)) return;
+            allocations.Remove(id);
+            if (!conflict) return;
+            foreach (var old in declined.Where(p => p.Value <= time).ToArray()) declined.Remove(old.Key);
+            declined[ip] = time + 600000;
         }
     }
 }

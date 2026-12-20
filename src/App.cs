@@ -201,6 +201,7 @@ namespace Harbor
         void Receive(object sender, CoreWebView2WebMessageReceivedEventArgs args)
         {
             int? slotSaveRequest = null;
+            int? deviceSaveRequest = null;
             try
             {
                 var edit = new JavaScriptSerializer().Deserialize<Edit>(args.WebMessageAsJson);
@@ -217,17 +218,24 @@ namespace Harbor
                         web.CoreWebView2.PostWebMessageAsJson(manager.PreviewSlots(edit));
                     return;
                 }
+                if (edit.action == "previewFixedIp")
+                {
+                    if (!closing && ready)
+                        web.CoreWebView2.PostWebMessageAsJson(manager.PreviewFixedIp(edit));
+                    return;
+                }
                 if (edit.action == "slots") slotSaveRequest = edit.request;
+                if (edit.action == "device") deviceSaveRequest = edit.request;
                 manager.Change(edit);
-                Send(false, "已保存", slotSaveRequest);
+                Send(false, "已保存", slotSaveRequest, deviceSaveRequest);
             }
-            catch (Exception ex) { Send(false, "保存失败 · " + ex.Message, slotSaveRequest); }
+            catch (Exception ex) { Send(false, "保存失败 · " + ex.Message, slotSaveRequest, deviceSaveRequest); }
         }
 
-        void Send(bool sample, string message, int? slotSaveRequest = null)
+        void Send(bool sample, string message, int? slotSaveRequest = null, int? deviceSaveRequest = null)
         {
             if (!closing && ready)
-                web.CoreWebView2.PostWebMessageAsJson(manager.Snapshot(sample, message, slotSaveRequest));
+                web.CoreWebView2.PostWebMessageAsJson(manager.Snapshot(sample, message, slotSaveRequest, deviceSaveRequest));
         }
     }
 }

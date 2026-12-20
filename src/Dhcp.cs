@@ -1,29 +1,31 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 
 namespace Harbor
 {
-    // This service owns only explicitly reserved leases on the local hotspot.
-    // Other requests go to Windows ICS. See RFC 2131 §4.1, §4.3 and RFC 6842.
+    // Windows ICS handles ordinary addresses. Harbor responds for usable
+    // reservations and for temporary assignments when Windows offers a blocked address.
     internal sealed class Dhcp
     {
         const int Discover = 1, Offer = 2, Request = 3, Decline = 4, Ack = 5, Nak = 6, Release = 7;
         const int LeaseSeconds = 3600;
         const uint Cookie = 0x63825363;
-        readonly AddressPool pool;
-        readonly LeaseBook book;
-        readonly Dictionary<long, uint> fixedAddresses;
-        readonly Dictionary<uint, long> owners;
+        readonly FixedAddresses addresses;
         readonly ObservedClients observed;
+        AddressPool Pool { get { return addresses.Pool; } }
+        LeaseBook Book { get { return addresses.Leases; } }
+        public object SyncRoot { get { return addresses; } }
 
         public Dhcp(AddressPool pool, LeaseBook book, Dictionary<long, uint> assignments, ObservedClients observed = null)
+            : this(new FixedAddresses(book) { Pool = pool }, observed)
         {
-            this.pool = pool;
-            this.book = book;
+            foreach (var pair in assignments) addresses.Reserve(pair.Key, pair.Value);
+        }
+
+        public Dhcp(FixedAddresses addresses, ObservedClients observed)
+        {
+            this.addresses = addresses;
             this.observed = observed;
-            fixedAddresses = assignments;
-            owners = assignments.ToDictionary(pair => pair.Value, pair => pair.Key);
         }
 
         static int Read16(byte[] frame, int offset)
@@ -42,7 +44,7 @@ namespace Harbor
         {
             public int Type, Start;
             public long Key;
-            public uint Current, Requested, Server;
+            public uint Current, Requested, Server, LeaseTime = LeaseSeconds;
             public byte[] ClientId;
         }
 
@@ -62,13 +64,13 @@ namespace Harbor
             if (key == 0 || (key & 0x010000000000L) != 0) return null;
             if (outbound)
             {
-                if (Mac(frame, 6) != Mac(pool.Hardware, 0) || AddressPool.Read(frame, 26) != pool.Gateway) return null;
+                if (Mac(frame, 6) != Mac(Pool.Hardware, 0) || AddressPool.Read(frame, 26) != Pool.Gateway) return null;
             }
             else
             {
                 uint destination = AddressPool.Read(frame, 30);
-                if (Mac(frame, 6) != key || (destination != uint.MaxValue && destination != pool.Gateway &&
-                    destination != pool.Broadcast)) return null;
+                if (Mac(frame, 6) != key || (destination != uint.MaxValue && destination != Pool.Gateway &&
+                    destination != Pool.Broadcast)) return null;
             }
 
             var message = new Message { Start = start, Key = key, Current = AddressPool.Read(frame, start + 12) };
@@ -83,6 +85,7 @@ namespace Harbor
                 if (index + size > end) return null;
                 if (code == 53 && size == 1) message.Type = frame[index];
                 if (code == 50 && size == 4) message.Requested = AddressPool.Read(frame, index);
+                if (code == 51 && size == 4) message.LeaseTime = AddressPool.Read(frame, index);
                 if (code == 54 && size == 4) message.Server = AddressPool.Read(frame, index);
                 if (code == 61 && size >= 2)
                 {
@@ -94,13 +97,6 @@ namespace Harbor
             return null;
         }
 
-        bool Unavailable(uint address, long key)
-        {
-            long owner;
-            return !pool.Usable(address) || pool.Busy(address, key) || book.Busy(address, key) ||
-                (owners.TryGetValue(address, out owner) && owner != key);
-        }
-
         // If Windows happens to offer a reserved address to another device,
         // withhold that offer and service this client's retry from the free pool.
         bool CheckWindowsLease(Message message, byte[] frame)
@@ -108,23 +104,19 @@ namespace Harbor
             if (message.Type != Offer && message.Type != Ack) return false;
             uint address = AddressPool.Read(frame, message.Start + 16);
             long key = message.Key;
-            if (!pool.Usable(address)) return false;
-            long owner;
-            bool reservedForOther = owners.TryGetValue(address, out owner) && owner != key;
-            if (!reservedForOther && !book.Busy(address, key))
+            if (!Pool.Usable(address)) return false;
+            bool renewal = message.Type == Ack && message.Current == address && Pool.Matches(address, key);
+            if (renewal || addresses.Check(key, address) == AddressIssue.None)
             {
-                // Remember in-flight Windows addresses for collision checks only.
-                book.Hold(key, address, false, message.Type == Offer ? 60 : LeaseSeconds);
+                Book.Hold(key, address, message.Type == Offer, message.Type == Offer ? 60 : message.LeaseTime);
                 return false;
             }
-            if (pool.Matches(address, key)) return false;
-            if (fixedAddresses.ContainsKey(key) && !Unavailable(fixedAddresses[key], key)) return true;
-            uint previous = book.Lookup(key, true);
-            if (previous != 0 && !Unavailable(previous, key)) return true;
-            for (uint candidate = pool.Broadcast - 1; candidate > pool.Network; candidate--)
+            if (addresses.Check(key, addresses.ReservedFor(key)) == AddressIssue.None ||
+                addresses.Check(key, Book.TemporaryFor(key)) == AddressIssue.None) return true;
+            for (uint candidate = Pool.Broadcast - 1; candidate > Pool.Network; candidate--)
             {
-                if (Unavailable(candidate, key)) continue;
-                book.Hold(key, candidate, true, 60);
+                if (addresses.Check(key, candidate) != AddressIssue.None) continue;
+                Book.Hold(key, candidate, true, 60, temporary: true);
                 break;
             }
             return true;
@@ -134,28 +126,37 @@ namespace Harbor
         // produce a local response, and it always uses the hotspot's own gateway.
         public bool Handle(byte[] frame, bool outbound, out byte[] response)
         {
+            lock (SyncRoot) return HandleLocked(frame, outbound, out response);
+        }
+
+        bool HandleLocked(byte[] frame, bool outbound, out byte[] response)
+        {
             response = null;
+            if (Pool == null) return false;
             Message message = Parse(frame, outbound);
-            if (message == null || (message.Server != 0 && message.Server != pool.Gateway)) return false;
+            if (message == null || (message.Server != 0 && message.Server != Pool.Gateway)) return false;
             if (outbound) return CheckWindowsLease(message, frame);
             long key = message.Key;
-            uint target;
-            bool temporary = !fixedAddresses.TryGetValue(key, out target) || Unavailable(target, key);
-            if (temporary) target = book.Lookup(key, true);
-            if (target == 0) return false;
             if (message.Type == Decline || message.Type == Release)
             {
                 bool conflict = message.Type == Decline;
-                book.End(key, conflict ? message.Requested : message.Current, conflict);
+                Book.End(key, conflict ? message.Requested : message.Current, conflict);
                 return false;
             }
             if (message.Type != Discover && message.Type != Request) return false;
-            if (Unavailable(target, key)) return false;
             uint requested = message.Requested == 0 ? message.Current : message.Requested;
+            uint target = addresses.ReservedFor(key);
+            bool confirmedRenewal = message.Type == Request && message.Current != 0 && message.Current == requested &&
+                Pool.Matches(requested, key);
+            bool localRenewal = confirmedRenewal && requested == target && Book.LocalLease(key, requested);
+            bool temporary = !localRenewal && addresses.Check(key, target) != AddressIssue.None;
+            if (temporary) target = Book.TemporaryFor(key);
+            if (confirmedRenewal && requested != target) return false;
+            if (!localRenewal && addresses.Check(key, target) != AddressIssue.None) return false;
             int kind = message.Type == Discover ? Offer : requested == target ? Ack : Nak;
             if (kind != Nak)
             {
-                book.Hold(key, target, temporary, kind == Ack ? LeaseSeconds : 60);
+                Book.Hold(key, target, kind == Offer, kind == Ack ? LeaseSeconds : 60u, temporary, local: true);
                 if (observed != null) observed.Touch(key, target);
             }
             response = Reply(frame, message, target, kind);
@@ -187,7 +188,7 @@ namespace Harbor
         byte[] Reply(byte[] request, Message msg, uint target, int kind)
         {
             var options = new List<byte> { 53, 1, (byte)kind };
-            Option(options, 54, pool.Gateway);
+            Option(options, 54, Pool.Gateway);
             if (msg.ClientId != null)
             {
                 options.Add(61);
@@ -197,10 +198,10 @@ namespace Harbor
             if (kind != Nak)
             {
                 Option(options, 51, LeaseSeconds);
-                Option(options, 1, pool.Mask);
-                Option(options, 3, pool.Gateway);
-                Option(options, 6, pool.Gateway);
-                Option(options, 28, pool.Broadcast);
+                Option(options, 1, Pool.Mask);
+                Option(options, 3, Pool.Gateway);
+                Option(options, 6, Pool.Gateway);
+                Option(options, 28, Pool.Broadcast);
             }
             options.Add(255);
 
@@ -211,13 +212,13 @@ namespace Harbor
             if (broadcast)
                 for (int i = 0; i < 6; i++) frame[i] = 255;
             else Array.Copy(request, 6, frame, 0, 6);
-            Array.Copy(pool.Hardware, 0, frame, 6, 6);
+            Array.Copy(Pool.Hardware, 0, frame, 6, 6);
             Write16(frame, 12, 0x0800);
             frame[14] = 0x45;
             Write16(frame, 16, length - 14);
             frame[22] = 64;
             frame[23] = 17;
-            Write32(frame, 26, pool.Gateway);
+            Write32(frame, 26, Pool.Gateway);
             Write32(frame, 30, broadcast ? uint.MaxValue : target);
             Write16(frame, 34, 67);
             Write16(frame, 36, 68);

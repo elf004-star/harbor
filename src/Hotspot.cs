@@ -37,8 +37,11 @@ namespace Harbor
             var profile = NetworkInformation.GetInternetConnectionProfile();
             if (profile == null) throw new InvalidOperationException("Windows 暂时没有可用的上游网络");
             var manager = NetworkOperatorTetheringManager.CreateFromConnectionProfile(profile);
+            var state = manager.TetheringOperationalState;
+            if (state != TetheringOperationalState.On && state != TetheringOperationalState.Off)
+                throw new InvalidOperationException("Windows 尚未确认热点状态");
             var result = new Hotspot {
-                On = manager.TetheringOperationalState == TetheringOperationalState.On,
+                On = state == TetheringOperationalState.On,
                 Capacity = (int)manager.MaxClientCount
             };
             if (!result.On) return result;
@@ -60,7 +63,8 @@ namespace Harbor
                 result.Peers.Add(peer);
             }
 
-            // Only manage one active Wi-Fi Direct adapter on the clients' subnet.
+            // A stale client address must not hide a changed hotspot subnet.
+            // Use client addresses to disambiguate only when there are multiple candidates.
             var matches = NetworkInterface.GetAllNetworkInterfaces()
                 .Where(n => n.OperationalStatus == OperationalStatus.Up &&
                     n.Description.IndexOf("Wi-Fi Direct", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -68,10 +72,17 @@ namespace Harbor
                     Adapter = n,
                     Addresses = n.GetIPProperties().UnicastAddresses.Where(a =>
                         a.Address.AddressFamily == AddressFamily.InterNetwork &&
-                        !a.Address.ToString().StartsWith("169.254.") &&
-                        result.Peers.Where(p => p.Ip != "").All(p => InSubnet(a, p.Ip))).ToArray()
+                        !a.Address.ToString().StartsWith("169.254.")).ToArray()
                 })
                 .Where(candidate => candidate.Addresses.Length > 0).ToArray();
+            var clients = result.Peers.Where(p => p.Ip != "").ToArray();
+            if (clients.Length != 0 && (matches.Length > 1 || (matches.Length == 1 && matches[0].Addresses.Length > 1)))
+            {
+                matches = matches.Select(candidate => new {
+                    candidate.Adapter,
+                    Addresses = candidate.Addresses.Where(a => clients.All(p => InSubnet(a, p.Ip))).ToArray()
+                }).Where(candidate => candidate.Addresses.Length > 0).ToArray();
+            }
             if (matches.Length == 1)
             {
                 result.Adapter = matches[0].Adapter;
@@ -83,6 +94,7 @@ namespace Harbor
 
         static bool InSubnet(UnicastIPAddressInformation local, string address)
         {
+            if (local.IPv4Mask == null) return false;
             byte[] mask = local.IPv4Mask.GetAddressBytes();
             byte[] host = local.Address.GetAddressBytes();
             byte[] other = IPAddress.Parse(address).GetAddressBytes();
