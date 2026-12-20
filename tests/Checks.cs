@@ -20,16 +20,144 @@ namespace Harbor
             var first = new Device { Online = true, Key = 2, Arrival = 2 };
             var high = new Device { Online = false, Key = 3, Priority = 2, Arrival = 3 };
             var all = new[] { high, low, first };
-            Expect(Seats.Select(all, 2).SetEquals(new long[] {1,2}), "Offline client took a seat");
+            Expect(SeatAllocation.Calculate(all, 2, 8).Granted.SetEquals(new long[] {1,2}), "Offline client took a seat");
             high.Online = true;
-            Expect(Seats.Select(all, 2).SetEquals(new long[] {2,3}), "High priority did not preempt");
+            Expect(SeatAllocation.Calculate(all, 2, 8).Granted.SetEquals(new long[] {2,3}), "High priority did not preempt");
             high.Limit = 0;
-            Expect(Seats.Select(all, 2).SetEquals(new long[] {1,2}), "Zero must release a seat");
+            var paused = SeatAllocation.Calculate(all, 2, 8);
+            Expect(paused.Granted.SetEquals(new long[] {1,2}) && paused.Waiting.Length == 0,
+                "Paused device kept its seat or joined the waiting list");
             high.Limit = -1;
             high.Online = false;
-            Expect(Seats.Select(all, 2).Contains(1), "Waiting client did not resume");
+            Expect(SeatAllocation.Calculate(all, 2, 8).Granted.Contains(1), "Waiting client did not resume");
             low.Priority = 1;
-            Expect(Seats.Select(all, 1).Single() == 1, "Equal priorities must preserve arrival order");
+            Expect(SeatAllocation.Calculate(all, 1, 8).Granted.Single() == 1, "Equal priorities must preserve arrival order");
+            var tied = new Device { Online = true, Key = 4, Arrival = 2 };
+            var capped = SeatAllocation.Calculate(new[] { tied, first, low }, 6, 1);
+            Expect(capped.Waiting.SequenceEqual(new long[] {2,4}), "Waiting order did not break an arrival tie by device key");
+        }
+
+        static Dictionary<string, object> PanelState(Manager manager)
+        {
+            return new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(manager.Snapshot(false, ""));
+        }
+
+        static IEnumerable<long> SeatKeys(Dictionary<string, object> result, string field)
+        {
+            return ((System.Collections.IEnumerable)result[field]).Cast<object>().Select(value => Convert.ToInt64(value));
+        }
+
+        static void CheckSeatPreview()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "Harbor-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                using (var app = new Manager(dir))
+                {
+                    var hotspot = new Hotspot { On = true, Capacity = 3 };
+                    var high = new Peer { Key = 3, Name = "work", Ip = "" };
+                    hotspot.Peers.AddRange(new[] {
+                        new Peer { Key = 1, Name = "first", Ip = "" },
+                        new Peer { Key = 2, Name = "second", Ip = "" }, high
+                    });
+                    app.Sync(hotspot, "");
+                    app.Change(new Edit { action = "device", key = 3, alias = "", priority = 2, limit = -1 });
+                    hotspot.Peers.Remove(high);
+                    app.Sync(hotspot, "");
+
+                    var edit = new Edit { action = "slots", slots = 1, followCapacity = false, request = 7 };
+                    var json = new JavaScriptSerializer();
+                    var preview = json.Deserialize<Dictionary<string, object>>(app.PreviewSlots(edit));
+                    var current = PanelState(app);
+                    Expect((string)preview["type"] == "slotsPreview" && (int)preview["request"] == 7 &&
+                        (int)preview["slotRevision"] == (int)current["slotRevision"], "Preview did not identify its request and state");
+                    Expect(SeatKeys(preview, "granted").SequenceEqual(new long[] {1}) &&
+                        SeatKeys(preview, "waiting").SequenceEqual(new long[] {2}), "Preview did not show the expected queue");
+                    Expect((int)current["slotSetting"] == 0, "Preview changed the saved quota");
+                    app.Change(edit);
+                    var saved = PanelState(app);
+                    Expect(SeatKeys(saved, "granted").SequenceEqual(SeatKeys(preview, "granted")) &&
+                        SeatKeys(saved, "waiting").SequenceEqual(SeatKeys(preview, "waiting")),
+                        "Preview and save disagreed for the same devices");
+
+                    hotspot.Peers.Add(high);
+                    app.Sync(hotspot, "");
+                    app.Change(edit);
+                    var latest = PanelState(app);
+                    Expect(SeatKeys(latest, "granted").SequenceEqual(new long[] {3}) &&
+                        SeatKeys(latest, "waiting").SequenceEqual(new long[] {1,2}), "Save did not use the latest device state");
+
+                    var draft = new Edit { action = "slots", slots = 2, followCapacity = false };
+                    hotspot.Capacity = 1;
+                    app.Sync(hotspot, "");
+                    var reduced = json.Deserialize<Dictionary<string, object>>(app.PreviewSlots(draft));
+                    Expect((int)reduced["slots"] == 1 && SeatKeys(reduced, "waiting").SequenceEqual(new long[] {1,2}),
+                        "Out-of-range draft preview did not use available capacity");
+                    bool rejected = false;
+                    try { app.Change(draft); }
+                    catch (ArgumentException) { rejected = true; }
+                    Expect(rejected && (int)PanelState(app)["slotSetting"] == 1, "Save accepted a draft above the latest capacity");
+
+                    hotspot.Capacity = 2;
+                    app.Sync(hotspot, "");
+                    app.Change(draft);
+                    hotspot.Capacity = 3;
+                    app.Sync(hotspot, "");
+                    Expect((int)PanelState(app)["slotSetting"] == 2 && (int)PanelState(app)["slots"] == 2,
+                        "A fixed draft turned into follow mode when capacity matched at save time");
+                }
+            }
+            finally
+            {
+                File.Delete(Path.Combine(dir, "devices.json"));
+                File.Delete(Path.Combine(dir, "devices.json.tmp"));
+                Directory.Delete(dir);
+            }
+        }
+
+        static void CheckSeatSettings()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "Harbor-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            var hotspot = new Hotspot { On = true, Capacity = 8 };
+            try
+            {
+                using (var app = new Manager(dir))
+                {
+                    app.Sync(hotspot, "");
+                    app.Change(new Edit { action = "slots", slots = 6 });
+                    Expect((int)PanelState(app)["slots"] == 6, "Fixed quota did not take effect");
+                    hotspot.Capacity = 4;
+                    app.Sync(hotspot, "");
+                    Expect((int)PanelState(app)["slots"] == 4, "Fixed quota did not respect reduced capacity");
+                    app.Change(new Edit { action = "slots" });
+                }
+                using (var app = new Manager(dir))
+                {
+                    hotspot.Capacity = 8;
+                    app.Sync(hotspot, "");
+                    Expect((int)PanelState(app)["slotSetting"] == 6 && (int)PanelState(app)["slots"] == 6,
+                        "Saving without editing replaced the original fixed quota");
+                    app.Change(new Edit { action = "slots", followCapacity = true });
+                }
+                using (var app = new Manager(dir))
+                {
+                    hotspot.Capacity = 4;
+                    app.Sync(hotspot, "");
+                    Expect((int)PanelState(app)["slotSetting"] == 0 && (int)PanelState(app)["slots"] == 4,
+                        "Saved follow-capacity setting lost its meaning after reload");
+                    hotspot.Capacity = 8;
+                    app.Sync(hotspot, "");
+                    Expect((int)PanelState(app)["slots"] == 8, "Quota did not follow recovered capacity");
+                }
+            }
+            finally
+            {
+                File.Delete(Path.Combine(dir, "devices.json"));
+                File.Delete(Path.Combine(dir, "devices.json.tmp"));
+                Directory.Delete(dir);
+            }
         }
 
         static void CheckPacing()
@@ -213,6 +341,8 @@ namespace Harbor
             try
             {
                 CheckSeats();
+                CheckSeatSettings();
+                CheckSeatPreview();
                 CheckPacing();
                 CheckDhcp();
                 CheckStorage();

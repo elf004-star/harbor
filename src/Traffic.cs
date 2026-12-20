@@ -95,14 +95,4 @@ namespace Harbor
             Control = reservations != null || lanes.Values.Any(lane => lane.Kbps >= 0);
         }
     }
-
-    internal static class Seats
-    {
-        public static HashSet<long> Select(IEnumerable<Device> devices, int count)
-        {
-            return new HashSet<long>(devices.Where(d => d.Online && d.Limit != 0)
-                .OrderByDescending(d => d.Priority).ThenBy(d => d.Arrival)
-                .ThenBy(d => d.Key).Take(count).Select(d => d.Key));
-        }
-    }
 }

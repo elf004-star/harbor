@@ -38,7 +38,8 @@ function units(bytes, rate = false) {
 const amount = bytes => units(bytes).join(' ');
 const dateText = time => new Date(time).toLocaleString('zh-CN', {month:'2-digit', day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
 const total = (list, key) => list.reduce((sum,d) => sum + d[key], 0);
-let state, editing, seats, tab = 'online', order = '', ascending = false, toastTimer;
+let state, editing, tab = 'online', order = '', ascending = false, toastTimer;
+let slotDraft = null, slotRequest = 0, slotPreviewRequest = 0, slotSaveRequest = null;
 const historyPoints = [];
 const rows = new Map();
 
@@ -182,6 +183,7 @@ function renderList() {
 }
 
 function render(data) {
+  const slotsChanged = state?.slotRevision !== data.slotRevision;
   state = data;
   const online = data.devices.filter(d => d.online);
   const n = online.length;
@@ -225,8 +227,13 @@ function render(data) {
       previewAddress(current);
     }
   }
-  if ($('settingsDialog').open) previewSlots();
-  if (data.message) {
+  const settingsOpen = $('settingsDialog').open;
+  const slotReply = data.slotSaveRequest != null;
+  const currentSave = slotReply && settingsOpen && data.slotSaveRequest === slotSaveRequest;
+  if (currentSave) slotSaveRequest = null;
+  if (settingsOpen && slotsChanged && !(currentSave && data.message === '已保存')) requestSlotPreview();
+  else if (currentSave) renderSlotControls();
+  if (data.message && (!slotReply || currentSave)) {
     if (data.message === '已保存') {
       document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
       showToast(data.live ? '设置已保存' : '设置已保存，等待计量服务就绪');
@@ -365,30 +372,69 @@ $('deviceForm').onsubmit = e => {
   post('device',{key:editing,alias:$('alias').value.trim(),fixedIp,limit,priority:Number($('priorityChoice').dataset.choice)});
 };
 
-function previewSlots() {
-  seats = Math.min(seats,state.capacity);
-  text('seats',seats || '—');
-  $('minus').disabled = seats<=1;
-  $('plus').disabled = seats >= state.capacity;
-  $('saveSlots').disabled = !state.capacity;
-  text('slotHint','高优先级设备接入后，低优先级设备自动让出上网名额，有空位时恢复。等待中的设备仍占用 Wi-Fi 连接位' +
-    (state.capacity ? '，最多可连接 ' + state.capacity + ' 台。' : '。'));
-  const ready = state.devices.filter(d => d.online && d.limit !== 0)
-    .sort((a,b) => b.priority-a.priority || a.arrival-b.arrival || a.key-b.key);
-  const waiting = ready.slice(seats);
+function slotNumber() {
+  return (slotDraft ?? state.slotSetting) || state.slotCapacity;
+}
+
+function slotEdit() {
+  if (slotDraft === null) return {};
+  if (slotDraft === 0) return { followCapacity: true };
+  return { slots: slotDraft, followCapacity: false };
+}
+
+function renderSlotControls() {
+  const capacity = state.slotCapacity;
+  const selected = slotNumber();
+  const saving = slotSaveRequest !== null;
+  const exceedsCapacity = slotDraft !== null && slotDraft > capacity;
+  text('seats',selected || '—');
+  $('minus').disabled = saving || !capacity || selected <= 1;
+  $('plus').disabled = saving || !capacity || selected >= capacity;
+  $('saveSlots').disabled = saving || !capacity || exceedsCapacity;
+  const status = !capacity ? '等待热点容量就绪。' :
+    exceedsCapacity ? '当前最多可设为 ' + capacity + ' 台，已保留未保存的名额。' :
+    (slotDraft ?? state.slotSetting) === 0 ? '跟随热点容量。' : '固定名额。';
+  text('slotHint',status + ' 高优先级设备先上网，同级按接入顺序排队。等待中的设备仍占用 Wi-Fi 连接位。');
+}
+
+function requestSlotPreview() {
+  renderSlotControls();
+  text('impact',state.slotCapacity ? '正在计算等待名单…' : '等待热点容量就绪');
+  $('impact').classList.remove('caution');
+  slotPreviewRequest = ++slotRequest;
+  post('previewSlots',{...slotEdit(), request:slotPreviewRequest});
+}
+
+function renderSlotPreview(data) {
+  if (!$('settingsDialog').open || data.request !== slotPreviewRequest ||
+      data.slotRevision !== state.slotRevision || !state.slotCapacity) return;
+  const waiting = data.waiting.map(key => state.devices.find(d => d.key === key)).filter(Boolean);
   $('impact').classList.toggle('caution',!!waiting.length);
-  text('impact',waiting.length ? '将等待名额 · ' + waiting.map(nameOf).join('、') :
-    '当前 ' + ready.length + ' 台设备可同时上网');
+  text('impact','预计生效名额 ' + data.slots + ' · ' + (waiting.length ?
+    '将等待名额 · ' + waiting.map(nameOf).join('、') : data.granted.length + ' 台设备可同时上网'));
+}
+
+function adjustSlots(step) {
+  const selected = slotNumber() + step;
+  slotDraft = selected === state.slotCapacity ? 0 : selected;
+  requestSlotPreview();
 }
 $('settings').onclick = $('quota').onclick = () => {
   if (!state) return;
-  seats = state.slots;
-  previewSlots();
+  slotDraft = null;
+  slotSaveRequest = null;
   $('settingsDialog').showModal();
+  requestSlotPreview();
 };
-$('minus').onclick = () => { seats--; previewSlots(); };
-$('plus').onclick = () => { seats++; previewSlots(); };
-$('settingsForm').onsubmit = e => { e.preventDefault(); post('slots',{slots:seats}); };
+$('minus').onclick = () => adjustSlots(-1);
+$('plus').onclick = () => adjustSlots(1);
+$('settingsForm').onsubmit = e => {
+  e.preventDefault();
+  if ($('saveSlots').disabled) return;
+  slotSaveRequest = ++slotRequest;
+  renderSlotControls();
+  post('slots',{...slotEdit(), request:slotSaveRequest});
+};
 $('windows').onclick = $('openSystem').onclick = () => post('settings');
 $('retry').onclick = () => post('refresh');
 $('quit').onclick = () => post('quit');
@@ -396,4 +442,7 @@ document.querySelectorAll('[data-close]').forEach(btn => btn.onclick = () => btn
 document.querySelectorAll('dialog').forEach(dialog => {
   dialog.onclose = () => document.body.append($('toast'));
 });
-window.chrome.webview.addEventListener('message',e => render(e.data));
+window.chrome.webview.addEventListener('message',e => {
+  if (e.data.type === 'slotsPreview') renderSlotPreview(e.data);
+  else render(e.data);
+});

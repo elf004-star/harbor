@@ -48,6 +48,8 @@ namespace Harbor
         public string fixedIp { get; set; }
         public long key { get; set; }
         public int? slots { get; set; }
+        public bool? followCapacity { get; set; }
+        public int? request { get; set; }
         public int? priority { get; set; }
         public int? limit { get; set; }
     }
@@ -64,7 +66,9 @@ namespace Harbor
         Rules rules = new Rules(new Dictionary<long, Lane>());
         string problem = "", saveError = "";
         long lastSample, lastSave, retry;
-        int slots;
+        SeatAllocation seats;
+        int slotRevision;
+        int SlotCapacity { get { return hotspot != null && hotspot.On ? hotspot.Capacity : 0; } }
         public static long Now { get { return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(); } }
 
         public Manager(string directory)
@@ -72,6 +76,7 @@ namespace Harbor
             path = Path.Combine(directory, "devices.json");
             history = File.Exists(path) ? json.Deserialize<History>(File.ReadAllText(path)) : new History();
             if (history == null || history.Devices == null) throw new InvalidDataException("设备记录损坏");
+            seats = SeatAllocation.Calculate(history.Devices, history.Slots, SlotCapacity);
         }
 
         public void Sync(Hotspot current, string error)
@@ -140,14 +145,13 @@ namespace Harbor
 
         void UpdateRules()
         {
-            int capacity = hotspot == null ? 0 : hotspot.Capacity;
-            slots = history.Slots == 0 ? capacity : Math.Min(capacity, history.Slots);
-            var active = Seats.Select(history.Devices, slots);
+            seats = SeatAllocation.Calculate(history.Devices, history.Slots, SlotCapacity);
+            slotRevision++;
             var map = new Dictionary<long, Lane>();
             foreach (Device d in history.Devices)
             {
                 if (!d.Online) { d.Lane = null; continue; }
-                int kbps = active.Contains(d.Key) ? d.Limit : 0;
+                int kbps = seats.Granted.Contains(d.Key) ? d.Limit : 0;
                 if (d.Lane == null || d.Lane.Kbps != kbps) d.Lane = new Lane(d.Meter, kbps);
                 map.Add(d.Key, d.Lane);
             }
@@ -178,14 +182,32 @@ namespace Harbor
             return "";
         }
 
+        int SlotSetting(Edit edit)
+        {
+            if (edit.followCapacity == true || (edit.followCapacity == null && edit.slots == SlotCapacity))
+                return 0;
+            return edit.slots ?? history.Slots;
+        }
+
+        public string PreviewSlots(Edit edit)
+        {
+            var preview = SeatAllocation.Calculate(history.Devices, SlotSetting(edit), SlotCapacity);
+            return json.Serialize(new {
+                type = "slotsPreview", request = edit.request, slotRevision = slotRevision,
+                slots = preview.Effective, granted = preview.Granted, waiting = preview.Waiting
+            });
+        }
+
         public void Change(Edit edit)
         {
             if (edit.action == "slots")
             {
-                if (hotspot == null || !edit.slots.HasValue || edit.slots < 1 || edit.slots > hotspot.Capacity)
-                    throw new ArgumentException("请重新选择上网名额");
+                int capacity = SlotCapacity;
+                if (capacity == 0) throw new ArgumentException("等待热点容量就绪");
+                if (edit.slots.HasValue && (edit.slots < 1 || edit.slots > capacity))
+                    throw new ArgumentException("当前最多可设为 " + capacity + " 台，请重新选择上网名额");
                 int previous = history.Slots;
-                history.Slots = edit.slots == hotspot.Capacity ? 0 : edit.slots.Value;
+                history.Slots = SlotSetting(edit);
                 try { Save(); } catch { history.Slots = previous; throw; }
             }
             else if (edit.action == "device")
@@ -253,7 +275,7 @@ namespace Harbor
             catch (Exception ex) { saveError = "保存失败 · " + ex.Message; }
         }
 
-        public string Snapshot(bool sample, string message)
+        public string Snapshot(bool sample, string message, int? slotSaveRequest = null)
         {
             bool on = hotspot != null && hotspot.On;
             bool live = on && filter != null && filter.Running && rules.Control == filter.Controlling;
@@ -265,7 +287,7 @@ namespace Harbor
                 rx = d.Online && live ? d.Rx : 0, tx = d.Online && live ? d.Tx : 0,
                 limit = d.Limit, priority = d.Priority,
                 state = !d.Online ? "offline" : !live ? "pending" : d.Limit == 0 ? "paused"
-                    : d.Lane.Kbps == 0 ? "waiting" : "active"
+                    : seats.Granted.Contains(d.Key) ? "active" : "waiting"
             }).ToArray();
             return json.Serialize(new {
                 on = on, live = live, sample = sample, message = message,
@@ -273,7 +295,10 @@ namespace Harbor
                 mask = on && hotspot.Pool != null ? AddressPool.Format(hotspot.Pool.Mask) : "",
                 issue = !String.IsNullOrEmpty(problem) ? problem : saveError,
                 ssid = on ? hotspot.Ssid : "", capacity = hotspot == null ? 0 : hotspot.Capacity,
-                slots = slots, devices = devices, since = history.Since, time = Now
+                slots = seats.Effective, slotSetting = history.Slots, slotCapacity = SlotCapacity,
+                slotRevision = slotRevision, slotSaveRequest = slotSaveRequest,
+                granted = seats.Granted, waiting = seats.Waiting,
+                devices = devices, since = history.Since, time = Now
             });
         }
 

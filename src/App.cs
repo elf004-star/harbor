@@ -200,6 +200,7 @@ namespace Harbor
 
         void Receive(object sender, CoreWebView2WebMessageReceivedEventArgs args)
         {
+            int? slotSaveRequest = null;
             try
             {
                 var edit = new JavaScriptSerializer().Deserialize<Edit>(args.WebMessageAsJson);
@@ -210,16 +211,23 @@ namespace Harbor
                     Process.Start(new ProcessStartInfo("ms-settings:network-mobilehotspot") { UseShellExecute = true });
                     return;
                 }
+                if (edit.action == "previewSlots")
+                {
+                    if (!closing && ready)
+                        web.CoreWebView2.PostWebMessageAsJson(manager.PreviewSlots(edit));
+                    return;
+                }
+                if (edit.action == "slots") slotSaveRequest = edit.request;
                 manager.Change(edit);
-                Send(false, "已保存");
+                Send(false, "已保存", slotSaveRequest);
             }
-            catch (Exception ex) { Send(false, "保存失败 · " + ex.Message); }
+            catch (Exception ex) { Send(false, "保存失败 · " + ex.Message, slotSaveRequest); }
         }
 
-        void Send(bool sample, string message)
+        void Send(bool sample, string message, int? slotSaveRequest = null)
         {
             if (!closing && ready)
-                web.CoreWebView2.PostWebMessageAsJson(manager.Snapshot(sample, message));
+                web.CoreWebView2.PostWebMessageAsJson(manager.Snapshot(sample, message, slotSaveRequest));
         }
     }
 }

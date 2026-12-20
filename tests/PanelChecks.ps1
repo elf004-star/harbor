@@ -1,0 +1,148 @@
+param([string]$Browser = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe")
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$tempRoot = (Get-Item -LiteralPath ([IO.Path]::GetTempPath())).FullName
+$work = Join-Path $tempRoot ('HarborPanel-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $work | Out-Null
+
+$bridge = @'
+const messages = [];
+const bridge = new EventTarget();
+bridge.postMessage = message => messages.push(message);
+window.chrome.webview = bridge;
+'@
+
+$checks = @'
+{
+  const el = id => document.getElementById(id);
+  const expect = (condition, message) => { if (!condition) throw new Error(message); };
+  const send = data => bridge.dispatchEvent(new MessageEvent('message',{ data }));
+  const devices = [1,2,3,4].map(key => ({
+    key, name: 'Device ' + key, alias: '', ip: '', mac: String(key), online: true,
+    last: 0, arrival: key, fixedIp: '', addressIssue: '', down: 0, up: 0, today: 0,
+    rx: 0, tx: 0, limit: -1, priority: 1, state: 'pending'
+  }));
+  function snapshot(capacity, slotSetting, slotRevision, response = {}) {
+    send({
+      on: capacity > 0, capacity, slotCapacity: capacity, slotSetting, slotRevision,
+      slots: Math.min(capacity,slotSetting || capacity), devices,
+      live: false, sample: false, issue: '', time: 0, since: 0, message: '',
+      ...response
+    });
+  }
+  function take(action) {
+    const message = messages.shift();
+    expect(message?.action === action, 'Expected WebView2 request ' + action);
+    return message;
+  }
+  function preview(request, slotRevision, slots, granted, waiting) {
+    send({ type: 'slotsPreview', request: request.request, slotRevision, slots, granted, waiting });
+  }
+
+  try {
+    snapshot(8,3,1);
+    el('settings').click();
+    const older = take('previewSlots');
+    preview(older,1,3,[1,2,3],[4]);
+    expect(el('impact').textContent.includes('Device 4'), 'Preview did not name the waiting device');
+    el('plus').click();
+    const current = take('previewSlots');
+    expect(current.slots === 4, 'Preview used a different draft');
+    preview(current,1,4,[1,2,3,4],[]);
+    const impact = el('impact').textContent;
+    expect(impact.includes('4'), 'Current preview was not shown');
+    preview(older,1,3,[1,2,3],[4]);
+    expect(el('impact').textContent === impact, 'Old draft response replaced the current preview');
+
+    snapshot(8,3,2);
+    const refreshed = take('previewSlots');
+    preview(refreshed,2,4,[1,2,3,4],[]);
+    const latestImpact = el('impact').textContent;
+    preview(refreshed,1,3,[1,2,3],[4]);
+    expect(el('impact').textContent === latestImpact, 'Old state response replaced the current preview');
+
+    el('plus').click();
+    const draft = take('previewSlots');
+    expect(draft.slots === 5 && draft.followCapacity === false, 'Manually setting five should be fixed');
+    snapshot(4,3,3);
+    const reduced = take('previewSlots');
+    expect(reduced.slots === 5 && el('seats').textContent === '5', 'Capacity change overwrote the draft');
+    preview(reduced,3,4,[1,2,3,4],[]);
+    expect(el('impact').textContent.includes('4'), 'Preview ignored reduced capacity');
+    expect(el('slotHint').textContent.includes('4') && el('saveSlots').disabled, 'Over-limit draft can be submitted');
+    el('saveSlots').click();
+    expect(messages.length === 0, 'Disabled save submitted an invalid draft');
+
+    snapshot(0,3,4);
+    expect(take('previewSlots').slots === 5 && el('saveSlots').disabled, 'Unavailable capacity discarded the draft');
+    snapshot(8,3,5);
+    expect(take('previewSlots').slots === 5 && !el('saveSlots').disabled, 'Capacity recovery did not restore the draft');
+    el('saveSlots').click();
+    const save = take('slots');
+    expect(save.slots === 5 && save.followCapacity === false, 'Save did not send the original draft');
+    snapshot(4,3,6,{ slotSaveRequest: save.request, message: 'Save failed: capacity is now four' });
+    expect(take('previewSlots').slots === 5, 'Failed save lost the draft in the next preview');
+    expect(el('settingsDialog').open && el('seats').textContent === '5' && el('saveSlots').disabled &&
+      el('toast').textContent.includes('capacity is now four'), 'Failed save did not preserve the dialog and show feedback');
+
+    el('settingsDialog').close();
+    snapshot(4,6,7);
+    el('settings').click();
+    const unchanged = take('previewSlots');
+    expect(!('slots' in unchanged) && !('followCapacity' in unchanged), 'Unedited preview changed the saved quota');
+    el('saveSlots').click();
+    const saveUnchanged = take('slots');
+    expect(!('slots' in saveUnchanged) && !('followCapacity' in saveUnchanged), 'Unedited save replaced the saved quota');
+    snapshot(4,6,8,{ slotSaveRequest: saveUnchanged.request, message: '\u5df2\u4fdd\u5b58' });
+    expect(!el('settingsDialog').open, 'Successful save did not close the settings dialog');
+
+    snapshot(4,3,9);
+    el('settings').click();
+    take('previewSlots');
+    el('plus').click();
+    const follow = take('previewSlots');
+    expect(follow.followCapacity === true && !('slots' in follow), 'Choosing the capacity limit did not select follow mode');
+    snapshot(8,3,10);
+    expect(take('previewSlots').followCapacity === true && el('seats').textContent === '8', 'Follow draft did not grow with capacity');
+
+    document.documentElement.dataset.harborChecks = 'passed';
+  } catch (error) {
+    document.documentElement.dataset.harborChecksError = error.message;
+  }
+}
+'@
+
+try {
+    $html = [IO.File]::ReadAllText((Join-Path $root 'src\index.html'))
+    $style = [IO.File]::ReadAllText((Join-Path $root 'src\style.css'))
+    $panel = [IO.File]::ReadAllText((Join-Path $root 'src\panel.js'))
+    $page = Join-Path $work 'checks.html'
+    $html = $html.Replace('/*STYLE*/', $style).Replace('/*SCRIPT*/', "$bridge`n$panel`n$checks")
+    [IO.File]::WriteAllText($page, $html, [Text.UTF8Encoding]::new($false))
+    $output = Join-Path $work 'dom.txt'
+    $errors = Join-Path $work 'browser.txt'
+    $profile = Join-Path $work 'profile'
+    $url = ([Uri]$page).AbsoluteUri
+    $arguments = @('--headless=new','--disable-background-networking','--disable-gpu','--no-first-run',
+        ('"--user-data-dir=' + $profile + '"'), '--dump-dom', $url)
+    $process = Start-Process -FilePath $Browser -ArgumentList $arguments -WindowStyle Hidden -PassThru `
+        -RedirectStandardOutput $output -RedirectStandardError $errors
+    if (!$process.WaitForExit(30000)) {
+        $process.Kill()
+        throw 'Panel checks timed out'
+    }
+    $dom = Get-Content -LiteralPath $output -Raw -Encoding UTF8
+    if ($process.ExitCode -ne 0) { throw (Get-Content -LiteralPath $errors -Raw -Encoding UTF8) }
+    if ($dom -notmatch 'data-harbor-checks="passed"') {
+        if ($dom -match 'data-harbor-checks-error="([^"]*)"') { throw $Matches[1] }
+        throw 'Panel checks did not run'
+    }
+    Write-Output 'Panel WebView2 message checks passed'
+}
+finally {
+    $target = Get-Item -LiteralPath $work
+    if ($target.Parent.FullName -eq $tempRoot -and !$target.LinkType -and $target.Name -like 'HarborPanel-*') {
+        Remove-Item -LiteralPath $target.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
