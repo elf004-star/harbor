@@ -188,7 +188,8 @@ namespace Harbor
             byte* mac = frame + (down ? 0 : 6);
             long key = 0;
             for (int i = 0; i < 6; i++) key = (key << 8) | mac[i];
-            if (rules.Observed != null) rules.Observed.Touch(key);
+            // Traffic still addressed to a disconnected client cannot confirm it is online.
+            if (!down && rules.Observed != null) rules.Observed.Touch(key);
             // DHCP starts before a joining MAC appears in Windows' client list.
             if (type == 0x0800 && IsDhcp(frame, length))
             {
