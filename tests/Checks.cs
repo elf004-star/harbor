@@ -169,6 +169,14 @@ namespace Harbor
             throw new Exception("Device not found: " + key);
         }
 
+        static Dictionary<string, object> DeviceState(Manager app, long key)
+        {
+            var devices = (System.Collections.IEnumerable)PanelState(app)["devices"];
+            foreach (Dictionary<string, object> device in devices)
+                if (Convert.ToInt64(device["key"]) == key) return device;
+            throw new Exception("Device not found: " + key);
+        }
+
         static Edit DeviceEdit(long key, string alias, int priority, int limit)
         {
             return new Edit { action = "device", key = key, alias = alias, priority = priority, limit = limit };
@@ -532,6 +540,66 @@ namespace Harbor
             Console.WriteLine("DHCP offer, confirmation, renewal, validation, conflict and fallback passed");
         }
 
+        static void CheckObservedClients()
+        {
+            long now = Manager.Now;
+            var seen = new ObservedClients();
+            seen.Touch(0, 0);
+            seen.Touch(0x010000000001L, 0);
+            seen.Touch(42, AddressPool.Parse("192.0.2.100"), now);
+            var active = seen.Active(now, ObservedClients.Timeout);
+            Expect(active.Length == 1 && active[0].Key == 42 && active[0].Ip == "192.0.2.100",
+                "Observed clients did not keep the valid MAC and lease address");
+            Expect(seen.Active(now + ObservedClients.Timeout + 1, ObservedClients.Timeout).Length == 0,
+                "Expired observed client stayed online");
+
+            var pool = TestPool();
+            const long key = 0x02000000002a;
+            uint ip = AddressPool.Parse("192.0.2.100");
+            var tracked = new ObservedClients();
+            byte[] reply;
+            var service = new Dhcp(pool, new LeaseBook(), new Dictionary<long,uint> { {key, ip} }, tracked);
+            Expect(service.Handle(Client(42,3,100,false), false, out reply) && reply[284] == 5,
+                "Reserved DHCP reply failed");
+            var recorded = tracked.Active(Manager.Now, ObservedClients.Timeout);
+            Expect(recorded.Length == 1 && recorded[0].Key == key && recorded[0].Ip == "192.0.2.100",
+                "Locally answered DHCP client was not observed");
+
+            string dir = Path.Combine(Path.GetTempPath(), "Harbor-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            var fake = new Hotspot { On = true, Capacity = 8, Pool = TestPool() };
+            try
+            {
+                using (var app = new Manager(dir))
+                {
+                    fake.Peers.Add(new Peer { Key = 42, Ip = "192.0.2.3", Name = "mac" });
+                    app.Sync(fake, "");
+                    app.Change(new Edit { action = "device", key = 42, alias = "", priority = 2, limit = 5000, fixedIp = "192.0.2.3" });
+                    fake.Peers.Clear();
+                    app.Sync(fake, "");
+                    Expect(!(bool)DeviceState(app, 42)["online"], "Fixture expected Windows to miss the client");
+                    app.CurrentRules.Observed.Touch(42, AddressPool.Parse("192.0.2.3"));
+                    app.Sync(fake, "");
+                    var state = DeviceState(app, 42);
+                    Expect((bool)state["online"] && (string)state["ip"] == "192.0.2.3",
+                        "Locally observed client did not return to the online list");
+                    Lane lane;
+                    Expect(app.CurrentRules.Lanes.TryGetValue(42, out lane) && lane.Kbps == 5000,
+                        "Observed client did not receive its traffic lane");
+                    app.CurrentRules.Observed.Touch(42, 0, Manager.Now - ObservedClients.Timeout - 1);
+                    app.Sync(fake, "");
+                    Expect(!(bool)DeviceState(app, 42)["online"] && !app.CurrentRules.Lanes.ContainsKey(42),
+                        "Observed client did not go offline after inactivity");
+                }
+            }
+            finally
+            {
+                File.Delete(Path.Combine(dir, "devices.json"));
+                File.Delete(Path.Combine(dir, "devices.json.tmp"));
+                Directory.Delete(dir);
+            }
+        }
+
         static void CheckStorage()
         {
             string dir = Path.Combine(Path.GetTempPath(), "Harbor-" + Guid.NewGuid());
@@ -607,6 +675,7 @@ namespace Harbor
                 CheckRuleUpdates();
                 CheckPacing();
                 CheckDhcp();
+                CheckObservedClients();
                 CheckStorage();
                 Console.WriteLine("Seats, pacing, persistence and device identity passed");
                 return 0;

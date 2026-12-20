@@ -111,11 +111,13 @@ namespace Harbor
         public readonly Dictionary<long, Lane> Lanes;
         public readonly bool Control;
         public readonly Dhcp Reservations;
+        public readonly ObservedClients Observed;
 
-        public Rules(Dictionary<long, Lane> lanes, Dhcp reservations = null)
+        public Rules(Dictionary<long, Lane> lanes, Dhcp reservations = null, ObservedClients observed = null)
         {
             Lanes = lanes;
             Reservations = reservations;
+            Observed = observed;
             Control = reservations != null || lanes.Values.Any(lane => lane.Kbps >= 0);
         }
     }

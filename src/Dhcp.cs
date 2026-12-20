@@ -15,11 +15,13 @@ namespace Harbor
         readonly LeaseBook book;
         readonly Dictionary<long, uint> fixedAddresses;
         readonly Dictionary<uint, long> owners;
+        readonly ObservedClients observed;
 
-        public Dhcp(AddressPool pool, LeaseBook book, Dictionary<long, uint> assignments)
+        public Dhcp(AddressPool pool, LeaseBook book, Dictionary<long, uint> assignments, ObservedClients observed = null)
         {
             this.pool = pool;
             this.book = book;
+            this.observed = observed;
             fixedAddresses = assignments;
             owners = assignments.ToDictionary(pair => pair.Value, pair => pair.Key);
         }
@@ -151,7 +153,11 @@ namespace Harbor
             if (Unavailable(target, key)) return false;
             uint requested = message.Requested == 0 ? message.Current : message.Requested;
             int kind = message.Type == Discover ? Offer : requested == target ? Ack : Nak;
-            if (kind != Nak) book.Hold(key, target, temporary, kind == Ack ? LeaseSeconds : 60);
+            if (kind != Nak)
+            {
+                book.Hold(key, target, temporary, kind == Ack ? LeaseSeconds : 60);
+                if (observed != null) observed.Touch(key, target);
+            }
             response = Reply(frame, message, target, kind);
             return true;
         }

@@ -60,10 +60,11 @@ namespace Harbor
         readonly History history;
         readonly JavaScriptSerializer json = new JavaScriptSerializer();
         readonly Stopwatch clock = Stopwatch.StartNew();
+        readonly ObservedClients observed = new ObservedClients();
         Hotspot hotspot;
         PacketFilter filter;
         LeaseBook leases = new LeaseBook();
-        Rules rules = new Rules(new Dictionary<long, Lane>());
+        Rules rules;
         string problem = "", saveError = "";
         long lastSample, lastSave, retry;
         SeatAllocation seats;
@@ -77,6 +78,7 @@ namespace Harbor
             path = Path.Combine(directory, "devices.json");
             history = File.Exists(path) ? json.Deserialize<History>(File.ReadAllText(path)) : new History();
             if (history == null || history.Devices == null) throw new InvalidDataException("设备记录损坏");
+            rules = new Rules(new Dictionary<long, Lane>(), null, observed);
             seats = SeatAllocation.Calculate(history.Devices, history.Slots, SlotCapacity);
         }
 
@@ -91,7 +93,10 @@ namespace Harbor
             var online = new HashSet<long>();
             if (current != null && current.On)
             {
-                foreach (Peer peer in current.Peers)
+                var peers = new List<Peer>(current.Peers);
+                foreach (Peer peer in observed.Active(time, ObservedClients.Timeout))
+                    if (!peers.Any(p => p.Key == peer.Key)) peers.Add(peer);
+                foreach (Peer peer in peers)
                 {
                     online.Add(peer.Key);
                     Device device = history.Devices.Find(d => d.Key == peer.Key);
@@ -134,6 +139,7 @@ namespace Harbor
                 }
                 filter.Dispose();
                 filter = null;
+                observed.Clear();
             }
             if (id != null && filter == null && time >= retry)
             {
@@ -165,8 +171,8 @@ namespace Harbor
                     if (hotspot.Pool.Usable(ip)) reservations.Add(d.Key, ip);
                 }
             }
-            var dhcp = reservations.Count == 0 ? null : new Dhcp(hotspot.Pool, leases, reservations);
-            rules = new Rules(map, dhcp);
+            var dhcp = reservations.Count == 0 ? null : new Dhcp(hotspot.Pool, leases, reservations, observed);
+            rules = new Rules(map, dhcp, observed);
             if (filter != null) filter.Update(rules);
         }
 

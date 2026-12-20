@@ -185,6 +185,10 @@ namespace Harbor
                 throw new InvalidOperationException("驱动返回的帧长度异常");
             byte* frame = packet + Header;
             int type = frame[12] * 256 + frame[13];
+            byte* mac = frame + (down ? 0 : 6);
+            long key = 0;
+            for (int i = 0; i < 6; i++) key = (key << 8) | mac[i];
+            if (rules.Observed != null) rules.Observed.Touch(key);
             // DHCP starts before a joining MAC appears in Windows' client list.
             if (type == 0x0800 && IsDhcp(frame, length))
             {
@@ -202,9 +206,6 @@ namespace Harbor
                 if (rules.Control) Forward(packet, down);
                 return;
             }
-            byte* mac = frame + (down ? 0 : 6);
-            long key = 0;
-            for (int i = 0; i < 6; i++) key = (key << 8) | mac[i];
             Lane lane;
             if (!rules.Lanes.TryGetValue(key, out lane) || Management(type, frame, length))
             {
