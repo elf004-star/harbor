@@ -69,6 +69,7 @@ namespace Harbor
         SeatAllocation seats;
         int slotRevision;
         int SlotCapacity { get { return hotspot != null && hotspot.On ? hotspot.Capacity : 0; } }
+        internal Rules CurrentRules { get { return rules; } }
         public static long Now { get { return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(); } }
 
         public Manager(string directory)

@@ -159,6 +159,24 @@ namespace Harbor
             Check(Call(down ? SendDown : SendUp, request, 16, false), "转发失败，已停止控制");
         }
 
+        void ForwardNative(IntPtr packet, bool down)
+        {
+            Forward((byte*)packet, down);
+        }
+
+        static byte[] CopyPacket(IntPtr packet, int length)
+        {
+            byte[] copy = new byte[Header + length];
+            Marshal.Copy(packet, copy, 0, copy.Length);
+            return copy;
+        }
+
+        void SendQueued(byte[] packet, int length, bool down, IntPtr scratch)
+        {
+            Marshal.Copy(packet, 0, scratch, Header + length);
+            Forward((byte*)scratch, down);
+        }
+
         void Process(byte* packet, Rules rules)
         {
             int length = *(int*)(packet + Length);
@@ -193,35 +211,23 @@ namespace Harbor
                 if (rules.Control) Forward(packet, down);
                 return;
             }
-            if (!rules.Control || lane.Admit(length, Stopwatch.GetTimestamp()))
+            if (!rules.Control)
             {
-                if (rules.Control) Forward(packet, down);
-                lane.Meter.Add(down, length);
+                lane.Observe(down, length);
+                return;
             }
-            else if (lane.HasSpace(length))
-            {
-                byte[] copy = new byte[Header + length];
-                Marshal.Copy((IntPtr)packet, copy, 0, copy.Length);
-                lane.Enqueue(copy);
-            }
+            IntPtr native = (IntPtr)packet;
+            lane.Submit(Stopwatch.GetTimestamp(), down, length,
+                () => ForwardNative(native, down),
+                () => CopyPacket(native, length));
         }
 
-        int Release(Rules rules, byte* scratch)
+        int Release(Rules rules, IntPtr scratch)
         {
             int wait = 100;
+            Action<byte[], int, bool> send = (frame, length, down) => SendQueued(frame, length, down, scratch);
             foreach (Lane lane in rules.Lanes.Values)
-            {
-                int due;
-                while ((due = lane.WaitMilliseconds(Stopwatch.GetTimestamp())) == 0)
-                {
-                    byte[] packet = lane.Take();
-                    bool down = (packet[Direction] & 1) != 0;
-                    Marshal.Copy(packet, 0, (IntPtr)scratch, packet.Length);
-                    Forward(scratch, down);
-                    lane.Meter.Add(down, packet.Length - Header);
-                }
-                wait = Math.Min(wait, due);
-            }
+                wait = Math.Min(wait, lane.Release(Stopwatch.GetTimestamp(), send));
             return wait;
         }
 
@@ -253,7 +259,7 @@ namespace Harbor
                         int count = read ? (int)(batch[1] >> 32) : 0;
                         if (count < 0 || count > Batch) throw new InvalidOperationException("驱动批次异常");
                         for (int i = 0; i < count; i++) Process(start + i * BufferSize, current);
-                        int wait = current.Control ? Release(current, start) : 100;
+                        int wait = current.Control ? Release(current, (IntPtr)start) : 100;
                         if (count == 0) signal.WaitOne(wait);
                     }
                 }

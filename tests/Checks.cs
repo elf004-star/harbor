@@ -160,23 +160,284 @@ namespace Harbor
             }
         }
 
+        static long DeviceNumber(Manager app, long key, string field)
+        {
+            var devices = (System.Collections.IEnumerable)PanelState(app)["devices"];
+            foreach (Dictionary<string, object> device in devices)
+                if (Convert.ToInt64(device["key"]) == key)
+                    return Convert.ToInt64(device[field]);
+            throw new Exception("Device not found: " + key);
+        }
+
+        static Edit DeviceEdit(long key, string alias, int priority, int limit)
+        {
+            return new Edit { action = "device", key = key, alias = alias, priority = priority, limit = limit };
+        }
+
+        static void CheckRuleUpdates()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "Harbor-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            var hotspot = new Hotspot { On = true, Capacity = 8 };
+            var first = new Peer { Key = 1, Name = "one", Ip = "" };
+            var second = new Peer { Key = 2, Name = "two", Ip = "" };
+            hotspot.Peers.AddRange(new[] { first, second });
+            try
+            {
+                using (var app = new Manager(dir))
+                {
+                    app.Sync(hotspot, "");
+                    app.Change(new Edit { action = "slots", slots = 2, followCapacity = false });
+                    app.Change(DeviceEdit(1, "", 1, 1000));
+                    app.Change(DeviceEdit(2, "", 2, 1000));
+
+                    Lane lane = app.CurrentRules.Lanes[1];
+                    var sent = new List<string>();
+                    long time = Ticks(1000);
+                    lane.Submit(time, true, 2500, () => sent.Add("burst"), () => { throw new Exception("copied immediate"); });
+                    lane.Submit(time, false, 1000, () => sent.Add("unexpected"), () => new byte[] { 11 });
+                    Expect(sent.SequenceEqual(new[] { "burst" }) && lane.Kbps == 1000,
+                        "Effective rule did not start with the granted device rate");
+                    app.Sync(hotspot, "");
+                    Expect(ReferenceEquals(lane, app.CurrentRules.Lanes[1]),
+                        "Refreshing rules replaced the lane for the same effective rate");
+                    app.Change(DeviceEdit(1, "renamed", 1, 1000));
+                    Expect(ReferenceEquals(lane, app.CurrentRules.Lanes[1]),
+                        "Editing a note replaced the lane for the same effective rate");
+                    Expect(lane.Release(time, (frame, length, down) => sent.Add("released")) == 8 && sent.Count == 1,
+                        "Same-rate update discarded queued frames or refilled credit");
+                    Expect(lane.Release(Ticks(1008), (frame, length, down) => sent.Add("released")) == 100 &&
+                        sent.SequenceEqual(new[] { "burst", "released" }),
+                        "Preserved queue did not release at its original schedule");
+
+                    long next = Ticks(2000);
+                    sent.Clear();
+                    Lane oldLane = app.CurrentRules.Lanes[1];
+                    oldLane.Submit(next, true, 2500, () => sent.Add("burst"), () => null);
+                    oldLane.Submit(next, false, 1000, () => sent.Add("unexpected"), () => new byte[] { 22 });
+                    app.Change(DeviceEdit(1, "renamed", 1, 2000));
+                    Lane faster = app.CurrentRules.Lanes[1];
+                    Expect(!ReferenceEquals(oldLane, faster) && faster.Kbps == 2000,
+                        "Changing the effective rate did not replace the lane");
+                    Expect(faster.Release(Ticks(3000), (frame, length, down) => sent.Add("stale")) == 100 &&
+                        sent.SequenceEqual(new[] { "burst" }), "Old queue survived a rate change");
+
+                    app.Change(DeviceEdit(1, "renamed", 1, 1000));
+                    sent.Clear();
+                    Lane granted = app.CurrentRules.Lanes[1];
+                    long seatTime = Ticks(4000);
+                    granted.Submit(seatTime, true, 2500, () => sent.Add("burst"), () => null);
+                    granted.Submit(seatTime, true, 1000, () => sent.Add("unexpected"), () => new byte[] { 33 });
+                    app.Change(new Edit { action = "slots", slots = 1, followCapacity = false });
+                    Lane blocked = app.CurrentRules.Lanes[1];
+                    Expect(!ReferenceEquals(granted, blocked) && blocked.Kbps == 0,
+                        "Losing a seat did not replace the lane with a blocking rule");
+                    int blockedSends = 0, blockedCopies = 0;
+                    blocked.Submit(seatTime, true, 100, () => blockedSends++, () => { blockedCopies++; return null; });
+                    Expect(blocked.Release(Ticks(5000), (frame, length, down) => blockedSends++) == 100 &&
+                        blockedSends == 0 && blockedCopies == 0 && sent.SequenceEqual(new[] { "burst" }),
+                        "Losing a seat did not stop traffic or discard the old queue");
+
+                    app.Change(new Edit { action = "slots", slots = 2, followCapacity = false });
+                    app.Change(DeviceEdit(1, "renamed", 1, 0));
+                    Lane paused = app.CurrentRules.Lanes[1];
+                    Expect(paused.Kbps == 0, "Paused device did not receive a blocking rule");
+                    paused.Submit(seatTime, true, 100, () => blockedSends++, () => { blockedCopies++; return null; });
+                    Expect(blockedSends == 0 && blockedCopies == 0, "Paused device forwarded or copied traffic");
+
+                    app.Change(DeviceEdit(1, "renamed", 1, -1));
+                    Lane free = app.CurrentRules.Lanes[1];
+                    int freeSends = 0;
+                    free.Submit(seatTime, false, 500, () => freeSends++, () => { blockedCopies++; return null; });
+                    Expect(free.Kbps == -1 && freeSends == 1 && blockedCopies == 0,
+                        "Granted unrestricted device did not forward immediately");
+
+                    app.Tick();
+                    long beforeDown = DeviceNumber(app, 1, "down");
+                    long beforeUp = DeviceNumber(app, 1, "up");
+                    sent.Clear();
+                    app.Change(DeviceEdit(1, "renamed", 1, 1000));
+                    long offlineTime = Ticks(6000);
+                    Lane offlineLane = app.CurrentRules.Lanes[1];
+                    offlineLane.Submit(offlineTime, true, 2500, () => sent.Add("burst"), () => null);
+                    offlineLane.Submit(offlineTime, false, 1000, () => sent.Add("unexpected"), () => new byte[] { 44 });
+                    hotspot.Peers.Remove(first);
+                    app.Sync(hotspot, "");
+                    Expect(!app.CurrentRules.Lanes.ContainsKey(1), "Offline device kept a lane");
+                    hotspot.Peers.Add(first);
+                    app.Sync(hotspot, "");
+                    Lane reconnected = app.CurrentRules.Lanes[1];
+                    Expect(!ReferenceEquals(offlineLane, reconnected) &&
+                        reconnected.Release(Ticks(7000), (frame, length, down) => sent.Add("stale")) == 100 &&
+                        sent.SequenceEqual(new[] { "burst" }),
+                        "Offline device reused its old queue after reconnecting");
+                    app.Tick();
+                    Expect(DeviceNumber(app, 1, "down") == beforeDown + 2500 &&
+                        DeviceNumber(app, 1, "up") == beforeUp,
+                        "Rule changes lost or double counted accumulated traffic");
+                    app.Tick();
+                    Expect(DeviceNumber(app, 1, "down") == beforeDown + 2500 &&
+                        DeviceNumber(app, 1, "up") == beforeUp,
+                        "Sampling accumulated traffic twice");
+                    reconnected.Submit(Ticks(8000), false, 500, () => freeSends++, () => null);
+                    app.Tick();
+                    Expect(DeviceNumber(app, 1, "down") == beforeDown + 2500 &&
+                        DeviceNumber(app, 1, "up") == beforeUp + 500,
+                        "New traffic after reconnecting was not accumulated with earlier usage");
+                }
+            }
+            finally
+            {
+                File.Delete(Path.Combine(dir, "devices.json"));
+                File.Delete(Path.Combine(dir, "devices.json.tmp"));
+                Directory.Delete(dir);
+            }
+        }
+
         static void CheckPacing()
         {
-            var zero = new Lane(new Meter(), 0);
-            Expect(!zero.Admit(64, 0) && !zero.HasSpace(64), "Paused traffic was accepted");
-            var free = new Lane(new Meter(), -1);
-            Expect(free.Admit(1514, 0), "Unrestricted traffic was blocked");
-            var lane = new Lane(new Meter(), 1000);
-            long sent = 0;
+            var blockedMeter = new Meter();
+            var blocked = new Lane(blockedMeter, 0);
+            int blockedSends = 0, blockedCopies = 0;
+            blocked.Submit(0, true, 1250, () => blockedSends++, () => { blockedCopies++; return new byte[1250]; });
+            blocked.Release(0, (frame, length, down) => blockedSends++);
+            Expect(blockedSends == 0 && blockedCopies == 0 && blockedMeter.Down == 0 && blockedMeter.Up == 0,
+                "Paused traffic was sent, copied or metered");
+
+            var freeMeter = new Meter();
+            var free = new Lane(freeMeter, -1);
+            int freeSends = 0, freeCopies = 0;
+            free.Submit(0, false, 1514, () => freeSends++, () => { freeCopies++; return new byte[1514]; });
+            Expect(freeSends == 1 && freeCopies == 0 && freeMeter.Up == 1514 && freeMeter.Down == 0,
+                "Unrestricted traffic was not forwarded and metered without copying");
+            free.Observe(true, 64);
+            free.Observe(false, 96);
+            Expect(freeMeter.Down == 64 && freeMeter.Up == 1610, "Listen observation was not metered by direction");
+
+            var burstMeter = new Meter();
+            var burstLane = new Lane(burstMeter, 1000);
+            var log = new List<string>();
+            int copies = 0;
+            byte[] queuedUp = { 1 }, queuedDown = { 2 };
+            burstLane.Submit(0, true, 1250, () => log.Add("first:D:1250"), () => { copies++; return null; });
+            burstLane.Submit(0, false, 1250, () => log.Add("second:U:1250"), () => { copies++; return null; });
+            Expect(log.SequenceEqual(new[] { "first:D:1250", "second:U:1250" }) && copies == 0 &&
+                burstMeter.Down == 1250 && burstMeter.Up == 1250,
+                "Short burst was not sent immediately in arrival order without copying");
+            burstLane.Submit(0, false, 800, () => log.Add("unexpected"), () => { copies++; return queuedUp; });
+            burstLane.Submit(0, true, 1000, () => log.Add("unexpected"), () => { copies++; return queuedDown; });
+            Expect(copies == 2 && burstMeter.Down == 1250 && burstMeter.Up == 1250,
+                "Queued frames were metered or copied when they should not be");
+            Action<byte[], int, bool> release = (frame, length, down) =>
+                log.Add(frame[0] + ":" + (down ? "D" : "U") + ":" + length);
+            Expect(burstLane.Release(0, release) == 7 && log.Count == 2, "Queue released before credit was available");
+            Expect(burstLane.Release(Ticks(7), release) == 8 &&
+                log.SequenceEqual(new[] { "first:D:1250", "second:U:1250", "1:U:800" }) &&
+                burstMeter.Up == 2050 && burstMeter.Down == 1250,
+                "Cross-direction FIFO order or timing was wrong after first release");
+            Expect(burstLane.Release(Ticks(15), release) == 100 &&
+                log.SequenceEqual(new[] { "first:D:1250", "second:U:1250", "1:U:800", "2:D:1000" }) &&
+                burstMeter.Down == 2250 && burstMeter.Up == 2050,
+                "Second queued frame was not released once or metered correctly");
+            Expect(burstLane.Release(Ticks(20), release) == 100 && log.Count == 4 && copies == 2,
+                "Queue released a frame twice or retried a sent frame");
+
+            var immediateFailureMeter = new Meter();
+            var immediateFailure = new Lane(immediateFailureMeter, 1000);
+            int failedImmediateAttempts = 0, failedCopies = 0;
+            Exception immediateError = null;
+            try
+            {
+                immediateFailure.Submit(0, true, 1000, () => {
+                    failedImmediateAttempts++;
+                    throw new InvalidOperationException("forward failed");
+                }, () => { failedCopies++; return new byte[1000]; });
+            }
+            catch (InvalidOperationException ex) { immediateError = ex; }
+            Expect(immediateError != null && failedImmediateAttempts == 1 && failedCopies == 0 &&
+                immediateFailureMeter.Down == 0 && immediateFailureMeter.Up == 0 &&
+                immediateFailure.Release(Ticks(1000), (frame, length, down) => failedImmediateAttempts++) == 100 &&
+                failedImmediateAttempts == 1, "Failed immediate send was metered, queued or retried");
+
+            var failureMeter = new Meter();
+            var failing = new Lane(failureMeter, 1000);
+            int immediateSends = 0, attempts = 0;
+            failing.Submit(0, true, 2500, () => immediateSends++, () => null);
+            failing.Submit(0, false, 1000, () => immediateSends++, () => new byte[] { 9 });
+            Exception failure = null;
+            try
+            {
+                failing.Release(Ticks(8), (frame, length, down) => {
+                    attempts++;
+                    throw new InvalidOperationException("send failed");
+                });
+            }
+            catch (InvalidOperationException ex) { failure = ex; }
+            Expect(failure != null && failure.Message == "send failed" && attempts == 1 &&
+                immediateSends == 1 && failureMeter.Down == 2500 && failureMeter.Up == 0,
+                "Failed expiry send was swallowed, metered or retried");
+            Expect(failing.Release(Ticks(100), (frame, length, down) => attempts++) == 100 && attempts == 1,
+                "Failed frame stayed queued for retry");
+
+            var fullMeter = new Meter();
+            var full = new Lane(fullMeter, 1);
+            int fullSends = 0, fullCopies = 0;
+            full.Submit(0, true, 1536, () => fullSends++, () => { fullCopies++; return null; });
+            for (int i = 0; i < 6; i++)
+                full.Submit(0, false, 1024, () => fullSends++, () => { fullCopies++; return new byte[] { (byte)i }; });
+            full.Submit(0, false, 1, () => fullSends++, () => { fullCopies++; return new byte[] { 99 }; });
+            Expect(fullSends == 1 && fullCopies == 6 && fullMeter.Down == 1536 && fullMeter.Up == 0,
+                "Full queue accepted or metered a dropped frame");
+            int released = 0;
+            Expect(full.Release(Ticks(8192), (frame, length, down) =>
+                { if (down) fullSends++; else released++; }) == 8192 &&
+                released == 1 && fullMeter.Up == 1024 && fullMeter.Down == 1536,
+                "Queued frame release count or metering was wrong at full capacity");
+
+            var firstMeter = new Meter();
+            var firstLane = new Lane(firstMeter, 1000);
+            var otherMeter = new Meter();
+            var other = new Lane(otherMeter, 1000);
+            int firstSends = 0, otherSends = 0;
+            firstLane.Submit(0, true, 2500, () => firstSends++, () => null);
+            firstLane.Submit(0, false, 1000, () => firstSends++, () => new byte[] { 7 });
+            other.Submit(0, true, 1000, () => otherSends++, () => null);
+            Expect(firstSends == 1 && otherSends == 1 && firstMeter.Down == 2500 &&
+                firstMeter.Up == 0 && otherMeter.Down == 1000 && otherMeter.Up == 0,
+                "Device quotas were not independent");
+
+            var simMeter = new Meter();
+            var sim = new Lane(simMeter, 1000);
+            long downSent = 0, upSent = 0;
+            int lastSeq = -1;
+            bool ordered = true;
+            Action<int, bool, int> record = (seq, down, length) => {
+                if (seq <= lastSeq) ordered = false;
+                lastSeq = seq;
+                if (down) downSent += length; else upSent += length;
+            };
             for (int ms = 0; ms < 10000; ms++)
             {
-                long time = ms * Stopwatch.Frequency / 1000;
-                if (lane.Admit(1250, time)) sent += 1250;
-                else if (lane.HasSpace(1250)) lane.Enqueue(new byte[PacketFilter.Header + 1250]);
-                while (lane.WaitMilliseconds(time) == 0) sent += lane.Take().Length - PacketFilter.Header;
+                long now = Ticks(ms);
+                bool down = ms % 2 == 0;
+                int seq = ms;
+                byte[] data = new byte[1250];
+                BitConverter.GetBytes(seq).CopyTo(data, 0);
+                sim.Submit(now, down, 1250, () => record(seq, down, 1250), () => data);
+                sim.Release(now, (frame, length, direction) =>
+                    record(BitConverter.ToInt32(frame, 0), direction, length));
             }
-            Expect(sent >= 1248750 && sent <= 1252500, "Rate outside 1 Mbps plus initial burst");
-            Console.WriteLine("Simulated 1 Mbps / 10 s: {0} bytes", sent);
+            long totalSent = downSent + upSent;
+            Expect(ordered && downSent > 0 && upSent > 0 &&
+                simMeter.Down == downSent && simMeter.Up == upSent,
+                "Interleaved simulation lost FIFO order or diverged from directional metering");
+            Expect(totalSent >= 1248750 && totalSent <= 1252500, "Rate outside 1 Mbps plus initial burst");
+            Console.WriteLine("Simulated 1 Mbps / 10 s: {0} bytes", totalSent);
+        }
+
+        static long Ticks(double milliseconds)
+        {
+            return (long)(milliseconds * Stopwatch.Frequency / 1000.0);
         }
 
         static AddressPool TestPool()
@@ -343,6 +604,7 @@ namespace Harbor
                 CheckSeats();
                 CheckSeatSettings();
                 CheckSeatPreview();
+                CheckRuleUpdates();
                 CheckPacing();
                 CheckDhcp();
                 CheckStorage();

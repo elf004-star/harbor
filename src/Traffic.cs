@@ -20,9 +20,16 @@ namespace Harbor
     // releases frames at the configured aggregate rate, independently per MAC.
     internal sealed class Lane
     {
+        struct Frame
+        {
+            public byte[] Data;
+            public int Length;
+            public bool Down;
+        }
+
         public readonly Meter Meter;
         public readonly int Kbps;
-        readonly Queue<byte[]> frames = new Queue<byte[]>();
+        readonly Queue<Frame> frames = new Queue<Frame>();
         readonly double bytesPerSecond, burst;
         long last;
         double credit;
@@ -43,42 +50,59 @@ namespace Harbor
             last = now;
         }
 
-        public bool Admit(int length, long now)
-        {
-            if (Kbps < 0) return true;
-            if (Kbps == 0 || frames.Count > 0) return false;
-            Refill(now);
-            if (credit < length) return false;
-            credit -= length;
-            return true;
-        }
-
-        public bool HasSpace(int length)
+        bool HasSpace(int length)
         {
             return Kbps > 0 && queued + length <= Math.Min(2097152, Math.Max(6144, bytesPerSecond * 0.25));
         }
 
-        public void Enqueue(byte[] packet)
+        void SendAndMeter(bool down, int length, Action send)
         {
-            frames.Enqueue(packet);
-            queued += packet.Length - PacketFilter.Header;
+            send();
+            Meter.Add(down, length);
         }
 
-        public int WaitMilliseconds(long now)
+        public void Submit(long now, bool down, int length, Action send, Func<byte[]> copy)
         {
-            if (frames.Count == 0) return 100;
-            Refill(now);
-            int next = frames.Peek().Length - PacketFilter.Header;
-            return Math.Max(0, (int)Math.Ceiling((next - credit) * 1000 / bytesPerSecond));
+            if (Kbps < 0)
+            {
+                SendAndMeter(down, length, send);
+                return;
+            }
+            if (Kbps == 0) return;
+            if (frames.Count == 0)
+            {
+                Refill(now);
+                if (credit >= length)
+                {
+                    SendAndMeter(down, length, send);
+                    credit -= length;
+                    return;
+                }
+            }
+            if (!HasSpace(length)) return;
+            frames.Enqueue(new Frame { Data = copy(), Length = length, Down = down });
+            queued += length;
         }
 
-        public byte[] Take()
+        public int Release(long now, Action<byte[], int, bool> send)
         {
-            byte[] packet = frames.Dequeue();
-            int length = packet.Length - PacketFilter.Header;
-            queued -= length;
-            credit -= length;
-            return packet;
+            while (frames.Count > 0)
+            {
+                Refill(now);
+                Frame frame = frames.Peek();
+                if (credit < frame.Length)
+                    return (int)Math.Ceiling((frame.Length - credit) * 1000 / bytesPerSecond);
+                frames.Dequeue();
+                queued -= frame.Length;
+                SendAndMeter(frame.Down, frame.Length, () => send(frame.Data, frame.Length, frame.Down));
+                credit -= frame.Length;
+            }
+            return 100;
+        }
+
+        public void Observe(bool down, int length)
+        {
+            Meter.Add(down, length);
         }
     }
 
