@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:">
+<title>热点管家</title>
+<style>/*STYLE*/</style>
+</head>
+<body>
+<header><div class="wrap top">
+  <div class="brand"><div id="mark" data-icon="wifi"></div>热点管家</div>
+  <div class="network"><i></i><span id="ssid">正在读取热点</span></div>
+  <div class="spacer"></div>
+  <button class="outline" id="settings"><span data-icon="settings"></span>管理设置</button>
+</div></header>
+<main class="wrap">
+  <div id="notice" hidden><span data-icon="info"></span><span id="warning"></span>
+    <button id="windows">打开移动热点</button><button id="retry">重试</button>
+  </div>
+  <section class="summary">
+    <article class="card chart">
+      <div class="line"><h2>实时网速</h2><span class="sub">最近 60 秒</span></div>
+      <div class="rates">
+        <div><span class="direction down" data-icon="down"></span>下载 <b id="down">—</b><small id="du">KB/s</small></div>
+        <div><span class="direction up" data-icon="up"></span>上传 <b id="up">—</b><small id="uu">KB/s</small></div>
+      </div>
+      <div class="plot"><canvas id="graph"></canvas><div id="hover" hidden></div></div>
+    </article>
+    <article class="card overview">
+      <div class="line"><h2>已连接设备</h2><button id="quota">上网名额<span data-icon="right"></span></button></div>
+      <div class="count"><b id="online">—</b><span id="capacity"></span><span id="waiting"></span></div>
+      <div id="segments"></div>
+      <div class="totals">
+        <div><span>今日流量</span><div id="today">—</div></div>
+        <div><span>累计流量</span><div id="total">—</div></div>
+      </div>
+    </article>
+  </section>
+  <section class="card list">
+    <div class="toolbar">
+      <h2>设备列表</h2>
+      <div id="tabs"><button class="selected" data-tab="online">在线</button><button data-tab="offline">离线</button></div>
+      <label id="searchBox"><span data-icon="search"></span><input id="search" type="search" placeholder="搜索设备、IP 或 MAC" aria-label="搜索设备"></label>
+    </div>
+    <div class="tablehead row">
+      <button data-sort="name">设备名称</button>
+      <button data-sort="rx"><span class="down" data-icon="down"></span>下载</button>
+      <button data-sort="tx"><span class="up" data-icon="up"></span>上传</button>
+      <button data-sort="usage">累计流量</button>
+      <button data-sort="limit">速度上限</button>
+      <button data-sort="priority">优先级</button>
+      <span>管理</span>
+    </div>
+    <div id="devices"></div>
+    <div id="empty">正在读取设备…</div>
+  </section>
+  <footer><span id="since"></span><span id="live"></span></footer>
+</main>
+<dialog id="deviceDialog">
+  <form id="deviceForm">
+    <div class="line"><h2>管理设备</h2><button class="icon" data-close type="button" aria-label="关闭" data-icon="close"></button></div>
+    <div class="identity"><div class="tile" id="deviceIcon"></div><div><strong id="deviceTitle"></strong><p id="address"></p></div></div>
+    <div class="usage"><div>累计下载<b id="usedDown"></b></div><div>累计上传<b id="usedUp"></b></div><div>今日流量<b id="usedToday"></b></div></div>
+    <label class="field">设备备注<input id="alias" maxlength="32" autocomplete="off" placeholder="输入方便识别的名称"></label>
+    <div id="reservation">
+      <label class="ipLine" for="fixedToggle">固定 IP
+        <span class="spacer"></span><span id="ipStatus"></span>
+        <input type="checkbox" role="switch" id="fixedToggle" aria-label="固定 IP">
+      </label>
+      <div id="ipOptions" hidden>
+        <div class="ipInput">
+          <input id="fixedIp" aria-label="固定 IPv4 地址" maxlength="15" autocomplete="off" spellcheck="false" placeholder="输入 IPv4 地址">
+          <button type="button" id="useCurrent">用当前 IP</button>
+        </div>
+        <p id="ipHint" class="hint" aria-live="polite"></p>
+      </div>
+    </div>
+    <fieldset><legend>速度上限</legend>
+      <div class="chooser" id="speedChoice">
+        <button type="button" data-value="-1">不限速</button><button type="button" data-value="1">自定义</button><button type="button" data-value="0">暂停上网</button>
+      </div>
+      <div id="capBox" hidden><input type="number" id="speed" min="0" max="10000" step="0.001" aria-label="速度上限"><span>Mbps</span></div>
+      <p class="hint" id="speedHint"></p>
+    </fieldset>
+    <fieldset><legend>上网优先级</legend>
+      <div class="chooser" id="priorityChoice">
+        <button type="button" data-value="0">低</button><button type="button" data-value="1">普通</button><button type="button" data-value="2">高</button>
+      </div>
+      <p class="hint">名额满时，优先级高的设备先上网。同级按接入顺序排队。</p>
+    </fieldset>
+    <div class="actions"><button type="button" data-close class="outline">取消</button><button class="primary" id="saveDevice" type="submit">保存设置</button></div>
+  </form>
+</dialog>
+<dialog id="settingsDialog">
+  <form id="settingsForm">
+    <div class="line"><h2>管理设置</h2><button class="icon" data-close type="button" aria-label="关闭" data-icon="close"></button></div>
+    <div class="slotLine"><strong>同时上网名额</strong><div id="stepper">
+      <button type="button" class="icon" id="minus" aria-label="减少名额" data-icon="minus"></button><b id="seats"></b>
+      <button type="button" class="icon" id="plus" aria-label="增加名额" data-icon="plus"></button>
+    </div></div>
+    <p class="hint" id="slotHint"></p>
+    <div id="impact"></div>
+    <div class="settingsInfo">
+      <strong>计量与运行</strong>
+      <p class="hint">按 MAC 地址在本机累计上下行流量。关闭窗口后在系统托盘继续运行，退出程序会停止计量并解除限速。</p>
+      <button type="button" id="openSystem">Windows 移动热点设置<span data-icon="external"></span></button>
+    </div>
+    <div class="actions"><button type="button" id="quit">退出程序</button><div class="spacer"></div><button type="button" class="outline" data-close>取消</button><button class="primary" type="submit" id="saveSlots">保存设置</button></div>
+  </form>
+</dialog>
+<div id="toast" hidden role="status"></div>
+<script>/*SCRIPT*/</script>
+</body>
+</html>

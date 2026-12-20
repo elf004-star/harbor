@@ -1,0 +1,399 @@
+'use strict';
+const $ = id => document.getElementById(id);
+const paths = {
+  wifi: 'M2 8a16 16 0 0 1 20 0M5.5 12a11 11 0 0 1 13 0M9 16a5 5 0 0 1 6 0M12 20h.01',
+  settings: 'M10 3h4l.7 2.4 2 .9 2.3-1.1 2.1 3.5-1.8 1.8v3l1.8 1.8-2.1 3.5-2.3-1.1-2 .9L14 21h-4l-.7-2.4-2-.9L5 18.8l-2.1-3.5 1.8-1.8v-3L2.9 8.7 5 5.2l2.3 1.1 2-.9z M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0',
+  right: 'M9 5l7 7-7 7', down: 'M12 3v17m-7-7 7 7 7-7', up: 'M12 21V4m-7 7 7-7 7 7',
+  search: 'M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0M16 16l5 5',
+  desktop: 'M4 3.5h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2v-10q0-2 2-2M12 18v3m-4 0h8',
+  phone: 'M8 2h8q2 0 2 2v16q0 2-2 2H8q-2 0-2-2V4q0-2 2-2M11 19h2',
+  printer: 'M6 8V3h12v5M6 18H4q-2 0-2-2v-6q0-2 2-2h16q2 0 2 2v6q0 2-2 2h-2M6 14h12v7H6zM17 11h1',
+  other: 'M5 10V7a7 7 0 0 1 14 0v3M5 14v3a7 7 0 0 0 14 0v-3M5 12h.1M19 12h.1M12 12h.1',
+  sliders: 'M3 7h3m5 0h10M3 17h10m5 0h3M11 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0M18 17a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0',
+  close: 'M6 6l12 12M18 6 6 18', minus: 'M5 12h14', plus: 'M5 12h14M12 5v14',
+  external: 'M10 5H5v14h14v-5M13 3h8v8M21 3l-10 10',
+  info: 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 11v5m0-9v.4'
+};
+const icon = name => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="' +
+  (name === 'wifi' ? 2.7 : 1.85) + '" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' + paths[name] + '"/></svg>';
+document.querySelectorAll('[data-icon]').forEach(el => { el.innerHTML = icon(el.dataset.icon); });
+const post = (action, data = {}) => window.chrome.webview.postMessage({ action, ...data });
+const text = (id, value) => { $(id).textContent = value; };
+const priorities = ['低','普通','高'];
+const nameOf = d => d.alias || d.name || '未知设备';
+const deviceType = d => {
+  const name = d.name + ' ' + d.alias;
+  if (/iphone|ipad|phone|android|手机|平板|huawei|vivo|oppo|xiaomi|redmi|honor|galaxy/i.test(name)) return 'phone';
+  if (/^NPI[0-9A-F]{6}|printer|打印机|laserjet/i.test(name)) return 'printer';
+  if (/desktop|laptop|macbook|电脑|pc-|笔记本/i.test(name)) return 'desktop';
+  return 'other';
+};
+function units(bytes, rate = false) {
+  const unit = ['B','KB','MB','GB','TB','PB'];
+  const power = Math.max(rate ? 1 : 0, Math.min(5, Math.floor(Math.log(Math.max(1,bytes)) / Math.log(1024))));
+  const value = bytes / 1024 ** power;
+  const digits = value === 0 || !power || value >= 100 ? 0 : value >= 10 ? 1 : 2;
+  return [value.toFixed(digits), unit[power] + (rate ? '/s' : '')];
+}
+const amount = bytes => units(bytes).join(' ');
+const dateText = time => new Date(time).toLocaleString('zh-CN', {month:'2-digit', day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});
+const total = (list, key) => list.reduce((sum,d) => sum + d[key], 0);
+let state, editing, seats, tab = 'online', order = '', ascending = false, toastTimer;
+const historyPoints = [];
+const rows = new Map();
+
+function showToast(message) {
+  clearTimeout(toastTimer);
+  text('toast',message);
+  $('toast').hidden = false;
+  toastTimer = setTimeout(() => { $('toast').hidden = true; },2700);
+}
+
+function paintChart() {
+  const canvas = $('graph');
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  const scale = window.devicePixelRatio || 1;
+  canvas.width = Math.round(w * scale);
+  canvas.height = Math.round(h * scale);
+  const ctx = canvas.getContext('2d');
+  ctx.scale(scale,scale);
+  const bottom = h - 24, left = 4, right = w - 4;
+  ctx.font = '11px "Segoe UI","Microsoft YaHei UI",sans-serif';
+  ctx.fillStyle = '#8a97a9';
+  ctx.strokeStyle = '#e5ebf1';
+  ctx.lineWidth = 1;
+  for(let i=0;i<4;i++) {
+    const y = Math.round(7 + (bottom-7)*i/3) + .5;
+    ctx.setLineDash(i === 3 ? [] : [4,4]);
+    ctx.beginPath(); ctx.moveTo(left,y); ctx.lineTo(right,y); ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  ['60 秒前','45 秒前','30 秒前','15 秒前','现在'].forEach((label,i) => {
+    ctx.textAlign = i === 0 ? 'left' : i === 4 ? 'right' : 'center';
+    ctx.fillText(label, left + i*(right-left)/4, h-4);
+  });
+  const peak = Math.max(1024,...historyPoints.flatMap(p => [p.rx,p.tx]));
+  const x = p => right - (right-left)*(state.time-p.time)/60000;
+  for (const [field,color] of [['tx','#7281ee'],['rx','#02aa8c']]) {
+    const points = historyPoints.filter(p => p.time >= state.time - 60000);
+    if (!points.length) continue;
+    const y = p => bottom - (bottom-10)*p[field]/peak;
+    const last = points.at(-1), first = points[0];
+    const gradient = ctx.createLinearGradient(0,0,0,bottom);
+    gradient.addColorStop(0,color + '36'); gradient.addColorStop(1,color + '03');
+    ctx.beginPath(); ctx.moveTo(x(first),y(first));
+    for (let i=1;i<points.length;i++) {
+      const prev = points[i-1], curr = points[i];
+      const mid = (x(prev)+x(curr))/2;
+      ctx.bezierCurveTo(mid,y(prev),mid,y(curr),x(curr),y(curr));
+    }
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = color; ctx.stroke();
+    ctx.lineTo(x(last),bottom); ctx.lineTo(x(first),bottom); ctx.closePath();
+    ctx.fillStyle = gradient; ctx.fill();
+    ctx.fillStyle = color; ctx.beginPath(); ctx.arc(x(last),y(last),3,0,Math.PI*2); ctx.fill();
+  }
+}
+new ResizeObserver(paintChart).observe($('graph'));
+$('graph').onpointermove = e => {
+  if (!historyPoints.length) return;
+  const w = $('graph').clientWidth;
+  const time = state.time - (1 - e.offsetX/w)*60000;
+  const p = historyPoints.reduce((a,b) => Math.abs(time-a.time) < Math.abs(time-b.time) ? a : b);
+  const info = $('hover');
+  info.hidden = Math.abs(time-p.time)>1500;
+  info.textContent = new Date(p.time).toLocaleTimeString('zh-CN') + '\n下载  ' + units(p.rx,true).join(' ') + '\n上传  ' + units(p.tx,true).join(' ');
+  info.style.left = Math.max(0,Math.min(w-info.offsetWidth,e.offsetX+12)) + 'px';
+};
+$('graph').onpointerleave = () => { $('hover').hidden = true; };
+
+function value(el, number, unit) {
+  el.replaceChildren(document.createTextNode(number));
+  if (unit) {
+    const small = document.createElement('small');
+    small.textContent = unit;
+    el.append(small);
+  }
+}
+function createRow(key) {
+  const row = document.createElement('div');
+  row.className = 'row entry';
+  row.innerHTML = '<div class="identity"><div class="tile"></div><div><div class="label"></div><div class="detail"></div></div></div>' +
+    '<div class="value"></div><div class="value"></div><div class="value"></div><div class="status"></div>' +
+    '<div class="priority"></div><button class="icon" title="管理设备">' + icon('sliders') + '</button>';
+  row.onclick = () => manage(key);
+  rows.set(key,row);
+  return row;
+}
+function renderList() {
+  if (!state) return;
+  const filter = $('search').value.toLowerCase().trim();
+  const matches = state.devices.filter(d => d.online === (tab === 'online') &&
+    [d.name,d.alias,d.ip,d.mac,d.fixedIp || ''].some(v => v.toLowerCase().includes(filter)));
+  const sortKey = d => {
+    if (order === 'name') return nameOf(d);
+    if (order === 'usage') return d.down + d.up;
+    if (order === 'limit') return d.limit < 0 ? Infinity : d.limit;
+    if (order) return d[order];
+    return d.online ? -d.arrival : d.last;
+  };
+  matches.sort((a,b) => {
+    const x = sortKey(a), y = sortKey(b);
+    const cmp = order === 'name' ? x.localeCompare(y,'zh-CN') : x-y;
+    return (ascending ? cmp : -cmp) || a.key-b.key;
+  });
+  const box = $('devices');
+  const ids = new Set(matches.map(d => d.key));
+  for (const [id,row] of rows) {
+    if(!ids.has(id)) { row.remove(); rows.delete(id); }
+  }
+  matches.forEach((d,i) => {
+    const row = rows.get(d.key) || createRow(d.key);
+    const [identity,rx,tx,usage,limit,priority,button] = row.children;
+    const type = deviceType(d);
+    const tile = identity.firstElementChild;
+    tile.className = 'tile ' + type;
+    tile.innerHTML = icon(type) + '<i class="led ' + (d.state === 'active' ? 'on' : d.state) + '"></i>';
+    const name = nameOf(d);
+    button.setAttribute('aria-label','管理 ' + name);
+    identity.querySelector('.label').textContent = name;
+    identity.title = name + '\n' + d.mac;
+    const detail = identity.querySelector('.detail');
+    detail.className = 'detail ' + d.state;
+    const status = { waiting:'等待名额', paused:'已暂停', pending:'待生效' }[d.state];
+    detail.textContent = !d.online ? dateText(d.last) + ' 离线' : [status,d.ip || '正在获取 IP'].filter(Boolean).join(' · ');
+    if (d.fixedIp) {
+      const label = reservationState(d);
+      detail.textContent += ' · ' + (d.online ? label : '固定 ' + d.fixedIp);
+      detail.classList.toggle('conflict',!!d.addressIssue);
+      identity.title += '\n固定 IP ' + d.fixedIp + ' · ' + label;
+    }
+    const speed = rate => d.online && state.live ? units(rate,true) : ['—'];
+    value(rx,...speed(d.rx)); value(tx,...speed(d.tx));
+    value(usage,...units(d.up + d.down));
+    usage.title = '下载 ' + amount(d.down) + ' · 上传 ' + amount(d.up);
+    limit.className = 'status ' + d.state;
+    limit.textContent = d.limit < 0 ? '不限速' : d.limit === 0 ? '0 Mbps' : (d.limit / 1000) + ' Mbps';
+    priority.innerHTML = '<span class="bars p' + d.priority + '"><i></i><i></i><i></i></span>' + priorities[d.priority];
+    if (box.children[i] !== row) box.insertBefore(row,box.children[i] || null);
+  });
+  $('empty').hidden = !!matches.length;
+  text('empty',filter ? '没有匹配的设备' : tab === 'online' ? '当前没有设备连接' : '暂无离线设备');
+}
+
+function render(data) {
+  state = data;
+  const online = data.devices.filter(d => d.online);
+  const n = online.length;
+  const waiting = online.filter(d => d.state === 'waiting').length;
+  $('ssid').parentElement.classList.toggle('on',data.on);
+  text('ssid',data.on ? data.ssid || '热点已开启' : data.issue ? '热点状态未知' : '热点未开启');
+  const warning = data.issue || (!data.on ? '在 Windows 中开启移动热点后，这里会自动显示设备。' : '');
+  $('notice').hidden = !warning;
+  text('warning',warning + (data.on && !data.live ? '，计量和规则暂未生效' : ''));
+  text('online',n);
+  text('capacity',data.capacity ? '/ ' + data.capacity + ' 台' : '台');
+  text('waiting',waiting ? waiting + ' 台等待名额' : '');
+  $('segments').innerHTML = Array.from({length:data.capacity},(_,i) => '<i class="' + (i<n ? 'filled' : '') + '"></i>').join('');
+  $('quota').firstChild.textContent = '上网名额 ' + (data.slots || '—');
+  const rx = total(online,'rx'), tx = total(online,'tx');
+  for(const [id,unit,number] of [['down','du',rx],['up','uu',tx]]) {
+    const [rate,label] = units(number,true);
+    text(id,data.live ? rate : '—'); text(unit,label);
+  }
+  if (data.sample && data.live) {
+    if (historyPoints.length && data.time - historyPoints.at(-1).time > 3500) historyPoints.length = 0;
+    historyPoints.push({time:data.time,rx,tx});
+    while (historyPoints.length && data.time-historyPoints[0].time > 60000) historyPoints.shift();
+  }
+  if(!data.live) historyPoints.length = 0;
+  paintChart();
+  for (const [id,amount] of [['today',total(data.devices,'today')],['total',total(data.devices,'down')+total(data.devices,'up')]]) {
+    const [v,u] = units(amount);
+    $(id).innerHTML = data.since ? '<b>' + v + '</b><small>' + u + '</small>' : '—';
+  }
+  text('since',data.since ? '自 ' + dateText(data.since) + ' 起，按面板运行时间累计' : '等待流量计量');
+  $('live').innerHTML = '<i class="led ' + (data.live?'on':'') + '"></i>' + (data.live?'实时计量中':'计量未启动');
+  for(const btn of $('tabs').children) {
+    btn.textContent = btn.dataset.tab === 'online' ? '在线 ' + n : '离线 ' + (data.devices.length-n);
+  }
+  renderList();
+  if ($('deviceDialog').open) {
+    const current = data.devices.find(d => d.key === editing);
+    if (current) {
+      updateDeviceUsage(current);
+      previewAddress(current);
+    }
+  }
+  if ($('settingsDialog').open) previewSlots();
+  if (data.message) {
+    if (data.message === '已保存') {
+      document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
+      showToast(data.live ? '设置已保存' : '设置已保存，等待计量服务就绪');
+    } else {
+      const open = document.querySelector('dialog[open]');
+      (open || document.body).append($('toast'));
+      showToast(data.message);
+    }
+  }
+}
+
+$('tabs').onclick = e => {
+  if (!e.target.dataset.tab) return;
+  tab = e.target.dataset.tab;
+  for(const btn of $('tabs').children) btn.classList.toggle('selected',btn.dataset.tab === tab);
+  renderList();
+};
+$('search').oninput = renderList;
+document.querySelectorAll('[data-sort]').forEach(btn => {
+  const caption = btn.innerHTML;
+  btn.dataset.caption = caption;
+  btn.onclick = () => {
+    ascending = order === btn.dataset.sort ? !ascending : btn.dataset.sort === 'name';
+    order = btn.dataset.sort;
+    document.querySelectorAll('[data-sort]').forEach(el => {
+      el.classList.toggle('sorted',el === btn);
+      el.innerHTML = el.dataset.caption + (el === btn ? (ascending?' ↑':' ↓') : '');
+    });
+    renderList();
+  };
+});
+
+function choose(group,choice) {
+  const el = $(group);
+  el.dataset.choice = choice;
+  for (const btn of el.children) {
+    const on = Number(btn.dataset.value) === choice;
+    btn.classList.toggle('active',on);
+    btn.setAttribute('aria-pressed',String(on));
+  }
+  if (group === 'speedChoice') {
+    $('capBox').hidden = choice !== 1;
+    $('speed').disabled = choice !== 1;
+    $('speed').required = choice === 1;
+    text('speedHint',choice === 0 ? '暂停上网会释放名额，设备仍保持 Wi-Fi 连接。' :
+      choice === 1 ? '上传和下载合计，0 表示暂停。1 Mbps 约为 125 KB/s。' : '设备可使用当前可用带宽。');
+  }
+}
+for (const group of ['priorityChoice','speedChoice']) {
+  $(group).onclick = e => {
+    if (!e.target.dataset.value) return;
+    choose(group,Number(e.target.dataset.value));
+    if (group === 'speedChoice' && !$('speed').disabled) $('speed').select();
+  };
+}
+function reservationState(d) {
+  if (!d.fixedIp) return '自动分配';
+  if (d.addressIssue) return d.addressIssue.includes('冲突') ? '地址冲突' : '待检查';
+  if (!d.online) return '待连接';
+  if (!state.live) return '待生效';
+  return d.fixedIp === d.ip ? '已匹配' : '待续租';
+}
+function ipv4(value) {
+  const octets = value.split('.');
+  if (octets.length !== 4 || octets.some(part => !/^(0|[1-9]\d{0,2})$/.test(part) || +part > 255)) return null;
+  return octets.reduce((n,part) => n * 256 + Number(part),0);
+}
+function addressError(d, value) {
+  if (!state.gateway || !state.mask) return '请开启热点，等网卡就绪后再设置固定 IP。';
+  const address = ipv4(value), gateway = ipv4(state.gateway), mask = ipv4(state.mask);
+  if (address === null) return '请输入完整的 IPv4 地址。';
+  if (address === gateway) return '该地址是热点网关，请换一个地址。';
+  const network = (gateway & mask) >>> 0;
+  const broadcast = network + 0xffffffff - mask;
+  if (address <= network || address >= broadcast) return '请选择热点网段内可用的主机地址，网关为 ' + state.gateway + '。';
+  const conflict = state.devices.find(other => other.key !== d.key &&
+    (other.fixedIp === value || (other.online && other.ip === value)));
+  if (conflict) return '该地址已由「' + nameOf(conflict) + '」使用或保留。';
+  return value === d.fixedIp ? d.addressIssue : '';
+}
+function previewAddress(d) {
+  const on = $('fixedToggle').checked;
+  const value = $('fixedIp').value.trim();
+  const error = on ? addressError(d,value) : '';
+  $('ipOptions').hidden = !on;
+  $('fixedIp').disabled = !on;
+  $('useCurrent').disabled = !d.online || !d.ip;
+  $('saveDevice').disabled = !!error && (!value || value !== d.fixedIp);
+  $('ipHint').classList.toggle('invalid',!!error);
+  const status = !on ? '自动分配' : value === d.fixedIp ? reservationState(d) : '待保存';
+  text('ipStatus',status);
+  text('ipHint',error || (value === d.ip && d.online ?
+    '面板运行时，按此设备的 MAC 地址保留当前 IP。' :
+    '设备需自动获取 IP。保存后，重连热点或等待 DHCP 续租。'));
+}
+function editAddress(useCurrent) {
+  const d = state.devices.find(device => device.key === editing);
+  if (!d) return;
+  if (useCurrent && d.online) $('fixedIp').value = d.ip;
+  previewAddress(d);
+}
+$('fixedToggle').onchange = () => {
+  editAddress(false);
+  if ($('fixedToggle').checked) $('fixedIp').select();
+};
+$('fixedIp').oninput = () => editAddress(false);
+$('useCurrent').onclick = () => editAddress(true);
+function updateDeviceUsage(d) {
+  text('address',(d.ip || '无 IP') + '  ·  ' + d.mac);
+  text('usedDown',amount(d.down)); text('usedUp',amount(d.up)); text('usedToday',amount(d.today));
+}
+function manage(key) {
+  const d = state.devices.find(d => d.key === key);
+  if (!d) return;
+  editing = key;
+  const type = deviceType(d);
+  $('deviceIcon').className = 'tile ' + type;
+  $('deviceIcon').innerHTML = icon(type);
+  text('deviceTitle',d.name || nameOf(d));
+  updateDeviceUsage(d);
+  $('alias').value = d.alias;
+  $('fixedToggle').checked = !!d.fixedIp;
+  $('fixedIp').value = d.fixedIp || d.ip || '';
+  previewAddress(d);
+  $('speed').value = d.limit > 0 ? d.limit/1000 : 5;
+  choose('speedChoice',Math.sign(d.limit));
+  choose('priorityChoice',d.priority);
+  $('deviceDialog').showModal();
+}
+$('deviceForm').onsubmit = e => {
+  e.preventDefault();
+  const choice = Number($('speedChoice').dataset.choice);
+  const limit = choice === 1 ? Math.round($('speed').valueAsNumber * 1000) : choice;
+  if ($('saveDevice').disabled) return;
+  const fixedIp = $('fixedToggle').checked ? $('fixedIp').value.trim() : '';
+  post('device',{key:editing,alias:$('alias').value.trim(),fixedIp,limit,priority:Number($('priorityChoice').dataset.choice)});
+};
+
+function previewSlots() {
+  seats = Math.min(seats,state.capacity);
+  text('seats',seats || '—');
+  $('minus').disabled = seats<=1;
+  $('plus').disabled = seats >= state.capacity;
+  $('saveSlots').disabled = !state.capacity;
+  text('slotHint','高优先级设备接入后，低优先级设备自动让出上网名额，有空位时恢复。等待中的设备仍占用 Wi-Fi 连接位' +
+    (state.capacity ? '，最多可连接 ' + state.capacity + ' 台。' : '。'));
+  const ready = state.devices.filter(d => d.online && d.limit !== 0)
+    .sort((a,b) => b.priority-a.priority || a.arrival-b.arrival || a.key-b.key);
+  const waiting = ready.slice(seats);
+  $('impact').classList.toggle('caution',!!waiting.length);
+  text('impact',waiting.length ? '将等待名额 · ' + waiting.map(nameOf).join('、') :
+    '当前 ' + ready.length + ' 台设备可同时上网');
+}
+$('settings').onclick = $('quota').onclick = () => {
+  if (!state) return;
+  seats = state.slots;
+  previewSlots();
+  $('settingsDialog').showModal();
+};
+$('minus').onclick = () => { seats--; previewSlots(); };
+$('plus').onclick = () => { seats++; previewSlots(); };
+$('settingsForm').onsubmit = e => { e.preventDefault(); post('slots',{slots:seats}); };
+$('windows').onclick = $('openSystem').onclick = () => post('settings');
+$('retry').onclick = () => post('refresh');
+$('quit').onclick = () => post('quit');
+document.querySelectorAll('[data-close]').forEach(btn => btn.onclick = () => btn.closest('dialog').close());
+document.querySelectorAll('dialog').forEach(dialog => {
+  dialog.onclose = () => document.body.append($('toast'));
+});
+window.chrome.webview.addEventListener('message',e => render(e.data));

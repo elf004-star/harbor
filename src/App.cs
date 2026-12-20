@@ -1,0 +1,225 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+
+namespace Harbor
+{
+    internal static class App
+    {
+        internal static readonly string Data = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "HarborHotspot");
+        internal static readonly string Loader = Path.Combine(Data, "WebView2-1.0.4402.50");
+        const string ShowEvent = @"Local\HarborHotspot.Open.2B067AB7";
+
+        [DllImport("user32.dll")]
+        static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+
+        static byte[] Resource(string name)
+        {
+            using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
+            using (var copy = new MemoryStream())
+            {
+                stream.CopyTo(copy);
+                return copy.ToArray();
+            }
+        }
+
+        public static string Page()
+        {
+            return Encoding.UTF8.GetString(Resource("index.html"))
+                .Replace("/*STYLE*/", Encoding.UTF8.GetString(Resource("style.css")))
+                .Replace("/*SCRIPT*/", Encoding.UTF8.GetString(Resource("panel.js")));
+        }
+
+        [STAThread]
+        static void Main()
+        {
+            SetProcessDpiAwarenessContext(new IntPtr(-4));
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            bool first;
+            using (var show = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEvent, out first))
+            {
+                if (!first) { show.Set(); return; }
+                try
+                {
+                    Directory.CreateDirectory(Loader);
+                    string path = Path.Combine(Loader, "WebView2Loader.dll");
+                    byte[] loader = Resource("WebView2Loader.dll");
+                    if (!File.Exists(path) || !File.ReadAllBytes(path).SequenceEqual(loader))
+                        File.WriteAllBytes(path, loader);
+                    AppDomain.CurrentDomain.AssemblyResolve += (sender, args) => {
+                        string name = new AssemblyName(args.Name).Name;
+                        if (name == "Microsoft.Web.WebView2.Core" || name == "Microsoft.Web.WebView2.WinForms")
+                            return Assembly.Load(Resource(name + ".dll"));
+                        return null;
+                    };
+                    Start(show);
+                }
+                catch (Exception ex) { MessageBox.Show(ex.Message, "热点管家", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+            }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static void Start(EventWaitHandle show)
+        {
+            CoreWebView2Environment.SetLoaderDllFolderPath(Loader);
+            using (var monitor = new Manager(Data))
+            using (var window = new PanelWindow(monitor, show))
+                Application.Run(window);
+        }
+    }
+
+    internal sealed class PanelWindow : Form
+    {
+        readonly Manager manager;
+        readonly EventWaitHandle show;
+        readonly WebView2 web = new WebView2 { Dock = DockStyle.Fill };
+        readonly NotifyIcon tray = new NotifyIcon();
+        readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 1000 };
+        bool closing, reading, ready, notified;
+        int ticks;
+
+        public PanelWindow(Manager manager, EventWaitHandle show)
+        {
+            this.manager = manager;
+            this.show = show;
+            Text = "热点管家";
+            Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+            BackColor = Color.FromArgb(245, 247, 249);
+            StartPosition = FormStartPosition.Manual;
+            Rectangle area = Screen.FromPoint(Cursor.Position).WorkingArea;
+            float scale;
+            using (var graphics = CreateGraphics()) scale = graphics.DpiX / 96f;
+            MinimumSize = new Size((int)(600 * scale), (int)(490 * scale));
+            Size = new Size(Math.Min((int)(1200 * scale), area.Width - 30),
+                            Math.Min((int)(875 * scale), area.Height - 30));
+            Location = new Point(area.Left + (area.Width - Width) / 2, area.Top + (area.Height - Height) / 2);
+            Controls.Add(web);
+            tray.Icon = Icon;
+            tray.Text = "热点管家";
+            tray.DoubleClick += (s, e) => Restore();
+            tray.ContextMenuStrip = new ContextMenuStrip();
+            tray.ContextMenuStrip.Items.Add("打开热点管家", null, (s, e) => Restore());
+            tray.ContextMenuStrip.Items.Add("退出并解除控制", null, (s, e) => Quit());
+            tray.Visible = true;
+            Shown += Initialize;
+            timer.Tick += (s, e) => {
+                if (show.WaitOne(0)) Restore();
+                if (ticks++ % 2 == 0) RefreshDevices();
+                manager.Tick();
+                Send(true, "");
+            };
+            FormClosing += (s, e) => {
+                if (!closing && e.CloseReason == CloseReason.UserClosing)
+                {
+                    e.Cancel = true;
+                    Hide();
+                    if (!notified)
+                    {
+                        tray.ShowBalloonTip(3000, Text, "正在托盘中计量。右键托盘图标可退出并解除控制。", ToolTipIcon.Info);
+                        notified = true;
+                    }
+                    return;
+                }
+                closing = true;
+                timer.Stop();
+                timer.Dispose();
+                tray.Visible = false;
+                tray.Dispose();
+            };
+        }
+
+        void Quit() { closing = true; Close(); }
+
+        void Restore()
+        {
+            Show();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Activate();
+            Send(false, "");
+        }
+
+        async void Initialize(object sender, EventArgs e)
+        {
+            try
+            {
+                var env = await CoreWebView2Environment.CreateAsync(null, Path.Combine(App.Data, "WebView"));
+                if (closing) return;
+                await web.EnsureCoreWebView2Async(env);
+                var core = web.CoreWebView2;
+                core.Settings.AreDevToolsEnabled = false;
+                core.Settings.AreDefaultContextMenusEnabled = false;
+                core.Settings.IsStatusBarEnabled = false;
+                core.Settings.IsZoomControlEnabled = false;
+                core.Settings.AreHostObjectsAllowed = false;
+                core.NewWindowRequested += (s, args) => args.Handled = true;
+                core.NavigationStarting += (s, args) => {
+                    if (args.Uri != "about:blank" && !args.Uri.StartsWith("data:text/html")) args.Cancel = true;
+                };
+                core.WebMessageReceived += Receive;
+                core.NavigationCompleted += (s, args) => {
+                    ready = args.IsSuccess;
+                    if (ready) Send(false, "");
+                };
+                core.NavigateToString(App.Page());
+                RefreshDevices();
+                timer.Start();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("启动面板失败\n" + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Quit();
+            }
+        }
+
+        async void RefreshDevices()
+        {
+            if (reading) return;
+            reading = true;
+            Hotspot current = null;
+            string error = "";
+            try { current = await Task.Run(() => Hotspot.Read()); }
+            catch (Exception ex) { error = "无法读取热点 · " + ex.Message; }
+            reading = false;
+            if (closing) return;
+            manager.Sync(current, error);
+            Send(false, "");
+        }
+
+        void Receive(object sender, CoreWebView2WebMessageReceivedEventArgs args)
+        {
+            try
+            {
+                var edit = new JavaScriptSerializer().Deserialize<Edit>(args.WebMessageAsJson);
+                if (edit.action == "quit") { BeginInvoke((Action)Quit); return; }
+                if (edit.action == "refresh") { RefreshDevices(); return; }
+                if (edit.action == "settings")
+                {
+                    Process.Start(new ProcessStartInfo("ms-settings:network-mobilehotspot") { UseShellExecute = true });
+                    return;
+                }
+                manager.Change(edit);
+                Send(false, "已保存");
+            }
+            catch (Exception ex) { Send(false, "保存失败 · " + ex.Message); }
+        }
+
+        void Send(bool sample, string message)
+        {
+            if (!closing && ready)
+                web.CoreWebView2.PostWebMessageAsJson(manager.Snapshot(sample, message));
+        }
+    }
+}
