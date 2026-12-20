@@ -188,16 +188,17 @@ function render(data) {
   state = data;
   const online = data.devices.filter(d => d.online);
   const n = online.length;
+  const connected = data.clientCount ?? n;
   const waiting = online.filter(d => d.state === 'waiting').length;
   $('ssid').parentElement.classList.toggle('on',data.on);
   text('ssid',data.on ? data.ssid || '热点已开启' : data.issue ? '热点状态未知' : '热点未开启');
   const warning = data.issue || (!data.on ? '在 Windows 中开启移动热点后，这里会自动显示设备。' : '');
   $('notice').hidden = !warning;
   text('warning',warning + (data.on && !data.live ? '，计量和规则暂未生效' : ''));
-  text('online',n);
+  text('online',connected);
   text('capacity',data.capacity ? '/ ' + data.capacity + ' 台' : '台');
   text('waiting',waiting ? waiting + ' 台等待名额' : '');
-  $('segments').innerHTML = Array.from({length:data.capacity},(_,i) => '<i class="' + (i<n ? 'filled' : '') + '"></i>').join('');
+  $('segments').innerHTML = Array.from({length:data.capacity},(_,i) => '<i class="' + (i<connected ? 'filled' : '') + '"></i>').join('');
   $('quota').firstChild.textContent = '上网名额 ' + (data.slots || '—');
   const rx = total(online,'rx'), tx = total(online,'tx');
   for(const [id,unit,number] of [['down','du',rx],['up','uu',tx]]) {

@@ -66,6 +66,16 @@ namespace Harbor
             }
         }
 
+        public void ForgetThrough(long key, long time)
+        {
+            lock (clients)
+            {
+                Entry entry;
+                if (clients.TryGetValue(key, out entry) && entry.Seen <= time)
+                    clients.Remove(key);
+            }
+        }
+
         public void Clear()
         {
             lock (clients) clients.Clear();

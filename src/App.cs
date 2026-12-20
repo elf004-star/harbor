@@ -12,6 +12,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
+using Windows.Networking.Connectivity;
 
 namespace Harbor
 {
@@ -88,8 +89,9 @@ namespace Harbor
         readonly WebView2 web = new WebView2 { Dock = DockStyle.Fill };
         readonly NotifyIcon tray = new NotifyIcon();
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 1000 };
-        bool closing, reading, ready, notified;
-        int ticks;
+        volatile bool closing;
+        bool reading, refreshAgain, ready, notified, watchingNetwork;
+        int ticks, networkRefreshQueued;
 
         public PanelWindow(Manager manager, EventWaitHandle show)
         {
@@ -134,6 +136,7 @@ namespace Harbor
                     return;
                 }
                 closing = true;
+                if (watchingNetwork) NetworkInformation.NetworkStatusChanged -= NetworkStatusChanged;
                 timer.Stop();
                 timer.Dispose();
                 tray.Visible = false;
@@ -174,6 +177,7 @@ namespace Harbor
                     if (ready) Send(false, "");
                 };
                 core.NavigateToString(App.Page());
+                WatchNetwork();
                 RefreshDevices();
                 timer.Start();
             }
@@ -184,19 +188,63 @@ namespace Harbor
             }
         }
 
-        async void RefreshDevices()
+        void WatchNetwork()
         {
-            if (reading) return;
-            reading = true;
-            Hotspot current = null;
-            string error = "";
-            string adapter = manager.HotspotAdapterId;
-            try { current = await Task.Run(() => Hotspot.Read(adapter)); }
-            catch (Exception ex) { error = "无法读取热点 · " + ex.Message; }
-            reading = false;
+            try
+            {
+                NetworkInformation.NetworkStatusChanged += NetworkStatusChanged;
+                watchingNetwork = true;
+            }
+            // The periodic refresh remains available if WinRT notifications are unavailable.
+            catch (COMException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        void NetworkStatusChanged(object sender)
+        {
+            var change = sender as NetworkStateChangeEventDetails;
+            if (closing || (change != null && !change.HasNewTetheringClientCount &&
+                !change.HasNewTetheringOperationalState)) return;
+            if (Interlocked.Exchange(ref networkRefreshQueued, 1) != 0) return;
+            try
+            {
+                BeginInvoke((Action)(() => {
+                    Interlocked.Exchange(ref networkRefreshQueued, 0);
+                    RefreshDevices(true);
+                }));
+            }
+            catch (InvalidOperationException)
+            {
+                Interlocked.Exchange(ref networkRefreshQueued, 0);
+            }
+        }
+
+        async void RefreshDevices(bool networkChanged = false)
+        {
             if (closing) return;
-            manager.Sync(current, error);
-            Send(false, "");
+            if (reading)
+            {
+                refreshAgain |= networkChanged;
+                return;
+            }
+            reading = true;
+            try
+            {
+                do
+                {
+                    refreshAgain = false;
+                    Hotspot current = null;
+                    string error = "";
+                    string adapter = manager.HotspotAdapterId;
+                    try { current = await Task.Run(() => Hotspot.Read(adapter)); }
+                    catch (Exception ex) { error = "无法读取热点 · " + ex.Message; }
+                    if (closing) return;
+                    manager.Sync(current, error);
+                    Send(false, "");
+                }
+                while (refreshAgain && !closing);
+            }
+            finally { reading = false; }
         }
 
         void Receive(object sender, CoreWebView2WebMessageReceivedEventArgs args)

@@ -61,6 +61,7 @@ namespace Harbor
         readonly JavaScriptSerializer json = new JavaScriptSerializer();
         readonly Stopwatch clock = Stopwatch.StartNew();
         readonly ObservedClients observed = new ObservedClients();
+        HashSet<long> windowsPeers = new HashSet<long>();
         Hotspot hotspot;
         PacketFilter filter;
         readonly FixedAddresses addresses;
@@ -132,6 +133,7 @@ namespace Harbor
                 addresses.Leases.Clear();
                 dhcp.ClearRenewals();
                 observed.Clear();
+                windowsPeers.Clear();
                 sessionAdapter = null;
                 sessionPool = null;
             }
@@ -147,9 +149,14 @@ namespace Harbor
             var online = new HashSet<long>();
             if (current != null && current.On)
             {
+                var listed = new HashSet<long>(current.Peers.Select(p => p.Key));
+                long snapshotTime = current.PeerSnapshotTime == 0 ? time : current.PeerSnapshotTime;
+                foreach (long key in windowsPeers.Except(listed))
+                    observed.ForgetThrough(key, snapshotTime);
+                windowsPeers = listed;
                 var peers = new List<Peer>(current.Peers);
                 foreach (Peer peer in observed.Active(time, ObservedClients.Timeout))
-                    if (!peers.Any(p => p.Key == peer.Key)) peers.Add(peer);
+                    if (!listed.Contains(peer.Key)) peers.Add(peer);
                 foreach (Peer peer in peers)
                 {
                     online.Add(peer.Key);
@@ -340,6 +347,7 @@ namespace Harbor
                 mask = on && hotspot.Pool != null ? AddressPool.Format(hotspot.Pool.Mask) : "",
                 issue = !String.IsNullOrEmpty(problem) ? problem : saveError,
                 ssid = on ? hotspot.Ssid : "", capacity = hotspot == null ? 0 : hotspot.Capacity,
+                clientCount = on ? hotspot.ClientCount : null,
                 slots = seats.Effective, slotSetting = history.Slots, slotCapacity = SlotCapacity,
                 slotRevision = slotRevision, slotSaveRequest = slotSaveRequest, deviceSaveRequest = deviceSaveRequest,
                 granted = seats.Granted, waiting = seats.Waiting,

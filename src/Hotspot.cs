@@ -27,6 +27,8 @@ namespace Harbor
     {
         public bool On;
         public int Capacity;
+        public int? ClientCount;
+        public long PeerSnapshotTime;
         public string Ssid;
         public NetworkInterface Adapter;
         public AddressPool Pool;
@@ -48,6 +50,7 @@ namespace Harbor
             try { result.Ssid = manager.GetCurrentAccessPointConfiguration().Ssid; }
             catch (Exception) { result.Ssid = ""; }
 
+            result.PeerSnapshotTime = Manager.Now;
             foreach (var client in manager.GetTetheringClients())
             {
                 string hex = client.MacAddress.Replace(":", "").Replace("-", "");
@@ -62,6 +65,7 @@ namespace Harbor
                 }
                 result.Peers.Add(peer);
             }
+            result.ClientCount = (int)manager.ClientCount;
 
             var candidates = NetworkInterface.GetAllNetworkInterfaces()
                 .Where(n => n.OperationalStatus == OperationalStatus.Up &&

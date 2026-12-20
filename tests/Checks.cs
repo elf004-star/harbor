@@ -583,6 +583,16 @@ namespace Harbor
                     var state = DeviceState(app, 42);
                     Expect((bool)state["online"] && (string)state["ip"] == "192.0.2.3",
                         "Locally observed client did not return to the online list");
+                    fake.Peers.Add(new Peer { Key = 42, Ip = "192.0.2.3", Name = "mac" });
+                    app.Sync(fake, "");
+                    fake.Peers.Clear();
+                    app.Sync(fake, "");
+                    Expect(!(bool)DeviceState(app, 42)["online"] && !app.CurrentRules.Lanes.ContainsKey(42),
+                        "A device that left the Windows hotspot list stayed online because of older traffic");
+                    app.CurrentRules.Observed.Touch(42, AddressPool.Parse("192.0.2.3"));
+                    app.Sync(fake, "");
+                    state = DeviceState(app, 42);
+                    Expect((bool)state["online"], "Fresh hotspot traffic did not bring the device back online");
                     Expect((string)state["fixedIpState"] == "unconfirmed" && (string)state["currentIp"] == "",
                         "A DHCP address in the device snapshot was treated as confirmed");
                     fake.Pool.Observe(AddressPool.Parse("192.0.2.3"), 42);
