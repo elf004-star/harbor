@@ -32,7 +32,7 @@ namespace Harbor
         public AddressPool Pool;
         public readonly List<Peer> Peers = new List<Peer>();
 
-        public static Hotspot Read()
+        public static Hotspot Read(string previousAdapter)
         {
             var profile = NetworkInformation.GetInternetConnectionProfile();
             if (profile == null) throw new InvalidOperationException("Windows 暂时没有可用的上游网络");
@@ -63,9 +63,7 @@ namespace Harbor
                 result.Peers.Add(peer);
             }
 
-            // A stale client address must not hide a changed hotspot subnet.
-            // Use client addresses to disambiguate only when there are multiple candidates.
-            var matches = NetworkInterface.GetAllNetworkInterfaces()
+            var candidates = NetworkInterface.GetAllNetworkInterfaces()
                 .Where(n => n.OperationalStatus == OperationalStatus.Up &&
                     n.Description.IndexOf("Wi-Fi Direct", StringComparison.OrdinalIgnoreCase) >= 0)
                 .Select(n => new {
@@ -76,12 +74,16 @@ namespace Harbor
                 })
                 .Where(candidate => candidate.Addresses.Length > 0).ToArray();
             var clients = result.Peers.Where(p => p.Ip != "").ToArray();
-            if (clients.Length != 0 && (matches.Length > 1 || (matches.Length == 1 && matches[0].Addresses.Length > 1)))
+            var matches = candidates.Select(candidate => new {
+                candidate.Adapter,
+                Addresses = candidate.Addresses.Where(a => clients.All(p => InSubnet(a, p.Ip))).ToArray()
+            }).Where(candidate => candidate.Addresses.Length > 0).ToArray();
+            if (matches.Length != 1 || matches[0].Addresses.Length != 1)
             {
-                matches = matches.Select(candidate => new {
-                    candidate.Adapter,
-                    Addresses = candidate.Addresses.Where(a => clients.All(p => InSubnet(a, p.Ip))).ToArray()
-                }).Where(candidate => candidate.Addresses.Length > 0).ToArray();
+                // A stale client address can outlive a subnet change on the known adapter.
+                var previous = candidates.Where(candidate => candidate.Adapter.Id == previousAdapter &&
+                    candidate.Addresses.Length == 1).ToArray();
+                if (previous.Length == 1) matches = previous;
             }
             if (matches.Length == 1)
             {

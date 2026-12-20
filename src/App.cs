@@ -190,7 +190,8 @@ namespace Harbor
             reading = true;
             Hotspot current = null;
             string error = "";
-            try { current = await Task.Run(() => Hotspot.Read()); }
+            string adapter = manager.HotspotAdapterId;
+            try { current = await Task.Run(() => Hotspot.Read(adapter)); }
             catch (Exception ex) { error = "无法读取热点 · " + ex.Message; }
             reading = false;
             if (closing) return;

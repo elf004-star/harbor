@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace Harbor
 {
@@ -12,12 +13,13 @@ namespace Harbor
         const uint Cookie = 0x63825363;
         readonly FixedAddresses addresses;
         readonly ObservedClients observed;
+        readonly Dictionary<long, Message> renewals = new Dictionary<long, Message>();
         AddressPool Pool { get { return addresses.Pool; } }
         LeaseBook Book { get { return addresses.Leases; } }
         public object SyncRoot { get { return addresses; } }
 
         public Dhcp(AddressPool pool, LeaseBook book, Dictionary<long, uint> assignments, ObservedClients observed = null)
-            : this(new FixedAddresses(book) { Pool = pool }, observed)
+            : this(new FixedAddresses(book) { Pool = pool, Ready = pool.NeighborsReady }, observed)
         {
             foreach (var pair in assignments) addresses.Reserve(pair.Key, pair.Value);
         }
@@ -26,6 +28,11 @@ namespace Harbor
         {
             this.addresses = addresses;
             this.observed = observed;
+        }
+
+        public void ClearRenewals()
+        {
+            renewals.Clear();
         }
 
         static int Read16(byte[] frame, int offset)
@@ -43,8 +50,8 @@ namespace Harbor
         sealed class Message
         {
             public int Type, Start;
-            public long Key;
-            public uint Current, Requested, Server, LeaseTime = LeaseSeconds;
+            public long Key, Until;
+            public uint Transaction, Current, Requested, Server, LeaseTime = LeaseSeconds;
             public byte[] ClientId;
         }
 
@@ -73,7 +80,10 @@ namespace Harbor
                     destination != Pool.Broadcast)) return null;
             }
 
-            var message = new Message { Start = start, Key = key, Current = AddressPool.Read(frame, start + 12) };
+            var message = new Message {
+                Start = start, Key = key, Transaction = AddressPool.Read(frame, start + 4),
+                Current = AddressPool.Read(frame, start + 12)
+            };
             int index = start + 240;
             while (index < end)
             {
@@ -105,21 +115,40 @@ namespace Harbor
             uint address = AddressPool.Read(frame, message.Start + 16);
             long key = message.Key;
             if (!Pool.Usable(address)) return false;
-            bool renewal = message.Type == Ack && message.Current == address && Pool.Matches(address, key);
-            if (renewal || addresses.Check(key, address) == AddressIssue.None)
+            bool renewal = addresses.Ready && message.Type == Ack && Pool.Matches(address, key) &&
+                IsWindowsRenewal(message, address);
+            bool available = addresses.Ready ? addresses.Check(key, address) == AddressIssue.None :
+                !addresses.ReservedForOther(key, address) && Book.Check(address, key) == AddressIssue.None;
+            if (renewal || available)
             {
-                Book.Hold(key, address, message.Type == Offer, message.Type == Offer ? 60 : message.LeaseTime);
+                if (message.Type == Offer) Book.Offer(key, address);
+                else Book.Acknowledge(key, address, message.LeaseTime);
                 return false;
             }
-            if (addresses.Check(key, addresses.ReservedFor(key)) == AddressIssue.None ||
-                addresses.Check(key, Book.TemporaryFor(key)) == AddressIssue.None) return true;
+            if (!addresses.Ready) return true;
+            if (addresses.Check(key, addresses.ReservedFor(key)) == AddressIssue.None || TemporaryFor(key) != 0)
+                return true;
             for (uint candidate = Pool.Broadcast - 1; candidate > Pool.Network; candidate--)
             {
                 if (addresses.Check(key, candidate) != AddressIssue.None) continue;
-                Book.Hold(key, candidate, true, 60, temporary: true);
+                Book.SuggestTemporary(key, candidate);
                 break;
             }
             return true;
+        }
+
+        bool IsWindowsRenewal(Message message, uint address)
+        {
+            if (message.Current != 0) return message.Current == address;
+            // DHCPACK can omit ciaddr, including in reply to a renewal.
+            Message request;
+            return renewals.TryGetValue(message.Key, out request) && request.Until > Manager.Now &&
+                request.Transaction == message.Transaction && request.Current == address;
+        }
+
+        uint TemporaryFor(long key)
+        {
+            return Book.TemporaryFor(key, address => addresses.Check(key, address) == AddressIssue.None);
         }
 
         // A true result consumes the frame. Only direct DHCP client messages can
@@ -136,27 +165,44 @@ namespace Harbor
             Message message = Parse(frame, outbound);
             if (message == null || (message.Server != 0 && message.Server != Pool.Gateway)) return false;
             if (outbound) return CheckWindowsLease(message, frame);
-            long key = message.Key;
             if (message.Type == Decline || message.Type == Release)
             {
                 bool conflict = message.Type == Decline;
-                Book.End(key, conflict ? message.Requested : message.Current, conflict);
+                Book.End(message.Key, conflict ? message.Requested : message.Current, conflict);
                 return false;
             }
+            if (message.Type == Discover || message.Type == Request) renewals.Remove(message.Key);
+            if (addresses.Ready && Respond(message, frame, out response)) return true;
+            if (message.Type == Request && message.Current != 0 && message.Server == 0 && message.Requested == 0)
+            {
+                long now = Manager.Now;
+                if (renewals.Count > 64)
+                    foreach (var old in renewals.Where(p => p.Value.Until <= now).ToArray()) renewals.Remove(old.Key);
+                message.Until = now + 60000;
+                renewals[message.Key] = message;
+            }
+            return false;
+        }
+
+        bool Respond(Message message, byte[] frame, out byte[] response)
+        {
+            response = null;
             if (message.Type != Discover && message.Type != Request) return false;
+            long key = message.Key;
             uint requested = message.Requested == 0 ? message.Current : message.Requested;
             uint target = addresses.ReservedFor(key);
             bool confirmedRenewal = message.Type == Request && message.Current != 0 && message.Current == requested &&
                 Pool.Matches(requested, key);
             bool localRenewal = confirmedRenewal && requested == target && Book.LocalLease(key, requested);
             bool temporary = !localRenewal && addresses.Check(key, target) != AddressIssue.None;
-            if (temporary) target = Book.TemporaryFor(key);
-            if (confirmedRenewal && requested != target) return false;
+            if (temporary) target = TemporaryFor(key);
+            if (temporary && confirmedRenewal && requested != target) return false;
             if (!localRenewal && addresses.Check(key, target) != AddressIssue.None) return false;
             int kind = message.Type == Discover ? Offer : requested == target ? Ack : Nak;
             if (kind != Nak)
             {
-                Book.Hold(key, target, kind == Offer, kind == Ack ? LeaseSeconds : 60u, temporary, local: true);
+                if (kind == Offer) Book.Offer(key, target, temporary);
+                else Book.Acknowledge(key, target, LeaseSeconds, temporary, local: true);
                 if (observed != null) observed.Touch(key, target);
             }
             response = Reply(frame, message, target, kind);

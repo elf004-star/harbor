@@ -696,13 +696,25 @@ namespace Harbor
                     byte[] frame, reply;
                     windows.Handle(Client(42, 1, 0, false), false, out frame);
                     Expect(service.Handle(frame, true, out reply), "Windows Offer bypassed the duplicate reservations");
+                    service.Handle(Client(42, 4, 253, false), false, out reply);
+                    var fallback = DeviceEdit(second, "", 1, -1);
+                    fallback.fixedIp = "192.0.2.253";
+                    Expect(PreviewReason(app, fallback) == "None", "An unsent fallback address accepted a DECLINE");
                     Expect(service.Handle(Client(42, 1, 0, false), false, out reply) &&
-                        AddressPool.Read(reply, 58) != ip, "Temporary allocation reused a duplicate reservation");
+                        AddressPool.Read(reply, 58) == ip - 1, "Temporary allocation did not use the free address");
 
                     hotspot.Pool.Observe(ip, first);
                     app.Sync(hotspot, "");
+                    Expect(!service.Handle(Client(42, 3, 254, true), false, out reply),
+                        "A confirmed Windows renewal did not reach Windows");
                     windows.Handle(Client(42, 3, 254, true), false, out frame);
                     Expect(!service.Handle(frame, true, out reply), "Confirmed Windows renewal was blocked");
+                    Array.Clear(frame, 54, 4);
+                    Expect(!service.Handle(frame, true, out reply),
+                        "A Windows ACK with a zero ciaddr blocked the confirmed device's renewal");
+                    frame[46]++;
+                    Expect(service.Handle(frame, true, out reply),
+                        "A Windows ACK without any matching renewal bypassed the duplicate reservations");
 
                     var edit = DeviceEdit(second, "rename", 1, -1);
                     app.Change(edit);
@@ -745,6 +757,12 @@ namespace Harbor
                         "Could not obtain the lease to protect");
                     edit.fixedIp = "192.0.2.101";
                     app.Change(edit);
+                    hotspot.Pool.Observe(ip, first);
+                    app.Sync(hotspot, "");
+                    Expect(service.Handle(Client(42, 3, 100, true), false, out reply) && reply[284] == 6,
+                        "Renewing the observed old address did not trigger a move to the usable reservation");
+                    hotspot.Pool = TestPool();
+                    app.Sync(hotspot, "");
                     Expect(service.Handle(Client(42, 1, 0, false), false, out reply) &&
                         AddressPool.Read(reply, 58) == ip + 1, "Changed reservation was not offered");
                     edit.fixedIp = "";
@@ -757,10 +775,20 @@ namespace Harbor
                     windows.Handle(Client(43, 1, 0, false), false, out frame);
                     Expect(service.Handle(frame, true, out reply), "Windows could reassign the protected lease");
                     app.Sync(null, "temporary failure");
-                    Expect(PreviewReason(app, edit) == "NetworkUnavailable" && !service.Handle(frame, true, out reply),
-                        "Address checks did not pause during a read failure");
+                    Expect(PreviewReason(app, edit) == "NetworkUnavailable" && service.Handle(frame, true, out reply),
+                        "Transient read failure did not pause preflight while preserving DHCP protection");
+                    var noNeighbors = new Hotspot { On = true, Capacity = 8, Pool =
+                        new AddressPool(hotspot.Pool.Gateway, hotspot.Pool.Mask, hotspot.Pool.Hardware, false) };
+                    app.Sync(noNeighbors, "");
+                    Expect(PreviewReason(app, edit) == "NetworkUnavailable" && service.Handle(frame, true, out reply),
+                        "Neighbor read failure was treated as an empty neighbor table");
                     app.Sync(hotspot, "");
                     Expect(PreviewReason(app, edit) == "Lease", "Transient read failure discarded an active lease");
+                    var changedGateway = new Hotspot { On = true, Capacity = 8, Pool =
+                        new AddressPool(hotspot.Pool.Gateway + 1, hotspot.Pool.Mask, hotspot.Pool.Hardware) };
+                    app.Sync(changedGateway, "");
+                    Expect(PreviewReason(app, edit) == "Lease", "Gateway change within the subnet discarded an active lease");
+                    app.Sync(hotspot, "");
                     now += 61000;
                     Expect(PreviewReason(app, edit) == "Lease", "An Offer timeout shortened the old lease");
                     service.Handle(Client(42, 7, 100, true), false, out reply);

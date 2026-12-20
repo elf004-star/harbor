@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -13,13 +14,15 @@ namespace Harbor
     {
         public readonly uint Gateway, Mask, Network, Broadcast;
         public readonly byte[] Hardware;
+        public bool NeighborsReady { get; private set; }
         readonly Dictionary<uint, long> owners = new Dictionary<uint, long>();
 
-        public AddressPool(uint gateway, uint mask, byte[] hardware)
+        public AddressPool(uint gateway, uint mask, byte[] hardware, bool neighborsReady = true)
         {
             Gateway = gateway;
             Mask = mask;
             Hardware = hardware;
+            NeighborsReady = neighborsReady;
             Network = Gateway & Mask;
             Broadcast = Network | ~Mask;
         }
@@ -78,7 +81,7 @@ namespace Harbor
             uint mask = Read(local.IPv4Mask.GetAddressBytes(), 0);
             if (mask < 0xffff0000 || mask > 0xfffffffc) return null;
             var pool = new AddressPool(Read(local.Address.GetAddressBytes(), 0), mask, mac);
-            pool.ReadNeighbors(adapter.GetIPProperties().GetIPv4Properties().Index);
+            pool.NeighborsReady = pool.ReadNeighbors(adapter.GetIPProperties().GetIPv4Properties().Index);
             return pool;
         }
 
@@ -86,14 +89,19 @@ namespace Harbor
         static extern int GetIpNetTable(IntPtr table, ref int length, bool sorted);
 
         // Only local ARP entries for this hotspot interface. No network probes.
-        void ReadNeighbors(int index)
+        bool ReadNeighbors(int index)
         {
+            const int InsufficientBuffer = 122, NoData = 232;
             int length = 0;
-            if (GetIpNetTable(IntPtr.Zero, ref length, false) != 122 || length < 4) return;
+            int result = GetIpNetTable(IntPtr.Zero, ref length, false);
+            if (result == NoData) return true;
+            if (result != InsufficientBuffer || length < 4) return false;
             IntPtr table = Marshal.AllocHGlobal(length);
             try
             {
-                if (GetIpNetTable(table, ref length, false) != 0) return;
+                result = GetIpNetTable(table, ref length, false);
+                if (result == NoData) return true;
+                if (result != 0 || length < 4) return false;
                 const int rowSize = 24;
                 int count = Math.Min(Marshal.ReadInt32(table), (length - 4) / rowSize);
                 byte[] row = new byte[rowSize];
@@ -106,6 +114,7 @@ namespace Harbor
                     for (int j = 8; j < 14; j++) key = (key << 8) | row[j];
                     Observe(Read(row, 16), key);
                 }
+                return true;
             }
             finally { Marshal.FreeHGlobal(table); }
         }
@@ -117,9 +126,13 @@ namespace Harbor
     {
         sealed class Allocation
         {
-            public long OfferUntil, LeaseUntil;
-            public bool Temporary, Local;
+            public long OfferUntil, LeaseUntil, SuggestedUntil;
+            public bool TemporaryOffer, TemporaryLease, LocalLease;
             public bool Active(long now) { return OfferUntil > now || LeaseUntil > now; }
+            public bool Temporary(long now)
+            {
+                return (TemporaryOffer && OfferUntil > now) || (TemporaryLease && LeaseUntil > now);
+            }
         }
 
         readonly Dictionary<Tuple<long, uint>, Allocation> allocations =
@@ -129,7 +142,8 @@ namespace Harbor
 
         public LeaseBook(Func<long> now = null)
         {
-            this.now = now ?? (() => Manager.Now);
+            var clock = Stopwatch.StartNew();
+            this.now = now ?? (() => clock.ElapsedMilliseconds);
         }
 
         public void Clear()
@@ -152,36 +166,57 @@ namespace Harbor
             return issue;
         }
 
-        public void Hold(long key, uint address, bool offer, uint seconds, bool temporary = false, bool local = false)
+        public void Offer(long key, uint address, bool temporary = false)
         {
             long time = now();
+            var entry = GetAllocation(key, address, time);
+            entry.SuggestedUntil = 0;
+            entry.OfferUntil = time + 60000;
+            entry.TemporaryOffer = temporary;
+        }
+
+        public void Acknowledge(long key, uint address, uint seconds, bool temporary = false, bool local = false)
+        {
+            long time = now();
+            var entry = GetAllocation(key, address, time);
+            entry.SuggestedUntil = 0;
+            entry.OfferUntil = 0;
+            entry.LeaseUntil = time + seconds * 1000L;
+            entry.LocalLease = local;
+            entry.TemporaryLease = temporary;
+        }
+
+        public void SuggestTemporary(long key, uint address)
+        {
+            long time = now();
+            GetAllocation(key, address, time).SuggestedUntil = time + 60000;
+        }
+
+        Allocation GetAllocation(long key, uint address, long time)
+        {
+            if (allocations.Count > 64)
+                foreach (var old in allocations.Where(p => !p.Value.Active(time) && p.Value.SuggestedUntil <= time).ToArray())
+                    allocations.Remove(old.Key);
             var id = Tuple.Create(key, address);
             Allocation entry;
             if (!allocations.TryGetValue(id, out entry)) allocations.Add(id, entry = new Allocation());
-            if (offer) entry.OfferUntil = time + seconds * 1000L;
-            else
-            {
-                entry.OfferUntil = 0;
-                entry.LeaseUntil = time + seconds * 1000L;
-                entry.Local = local;
-            }
-            entry.Temporary = temporary;
-            if (allocations.Count > 64)
-                foreach (var old in allocations.Where(p => !p.Value.Active(time)).ToArray()) allocations.Remove(old.Key);
+            return entry;
         }
 
-        public uint TemporaryFor(long key)
+        public uint TemporaryFor(long key, Func<uint, bool> available)
         {
             long time = now();
-            return allocations.Where(p => p.Key.Item1 == key && p.Value.Temporary && p.Value.Active(time))
-                .OrderByDescending(p => Math.Max(p.Value.LeaseUntil, p.Value.OfferUntil))
-                .Select(p => p.Key.Item2).FirstOrDefault();
+            return allocations.Where(p => p.Key.Item1 == key &&
+                    (p.Value.SuggestedUntil > time || p.Value.Temporary(time)))
+                .OrderByDescending(p => p.Value.Temporary(time))
+                .ThenByDescending(p => Math.Max(p.Value.LeaseUntil, p.Value.OfferUntil))
+                .Select(p => p.Key.Item2).FirstOrDefault(available);
         }
 
         public bool LocalLease(long key, uint address)
         {
             Allocation entry;
-            return allocations.TryGetValue(Tuple.Create(key, address), out entry) && entry.Local &&
+            return allocations.TryGetValue(Tuple.Create(key, address), out entry) && entry.LocalLease &&
                 entry.LeaseUntil > now();
         }
 

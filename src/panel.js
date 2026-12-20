@@ -165,7 +165,7 @@ function renderList() {
     const status = { waiting:'等待名额', paused:'已暂停', pending:'待生效' }[d.state];
     detail.textContent = !d.online ? dateText(d.last) + ' 离线' : [status,d.ip || '正在获取 IP'].filter(Boolean).join(' · ');
     if (d.fixedIp) {
-      const label = reservationState(d);
+      const label = reservationLabel(d.fixedIpState);
       detail.textContent += ' · ' + label;
       detail.classList.toggle('conflict',!!d.addressIssue);
       identity.title += '\n固定 IP ' + d.fixedIp + ' · ' + label;
@@ -228,6 +228,7 @@ function render(data) {
     const current = data.devices.find(d => d.key === editing);
     if (current) {
       updateDeviceUsage(current);
+      if (currentDeviceSave && addressPreview) addressPreview.result = null;
       refreshAddress(current, !data.sample);
     }
   }
@@ -294,11 +295,11 @@ for (const group of ['priorityChoice','speedChoice']) {
     if (group === 'speedChoice' && !$('speed').disabled) $('speed').select();
   };
 }
-function reservationState(d) {
+function reservationLabel(status) {
   return {
     automatic:'自动分配', offline:'待连接', matched:'已匹配', renew:'待续租', unconfirmed:'待确认',
     conflict:'地址冲突', held:'暂不可分配', network:'等待热点网络', outside:'不在当前热点网段', invalid:'待检查'
-  }[d.fixedIpState];
+  }[status];
 }
 
 function refreshAddress(d, refresh = false) {
@@ -331,21 +332,18 @@ function renderAddress(d) {
   const unchanged = value === d.fixedIp && !!value;
   const result = addressPreview?.result;
   const error = !on ? '' : !value ? '请输入完整的 IPv4 地址' : unchanged ? d.addressIssue : result?.issue;
-  const draftStatus = {
-    Reserved:'地址冲突', Neighbor:'地址冲突', Offer:'暂不可分配', Lease:'暂不可分配', Declined:'暂不可分配',
-    NetworkUnavailable:'等待热点网络', OutsideSubnet:'不在当前热点网段', None:'待保存'
-  };
-  const status = !on ? '自动分配' : unchanged ? reservationState(d) :
-    !value ? '待输入' : result ? draftStatus[result.reason] || '待检查' : '正在检查';
+  const status = !on ? '自动分配' : unchanged ? reservationLabel(d.fixedIpState) :
+    !value ? '待输入' : result ? reservationLabel(result.state) || '待保存' : '正在检查';
   $('ipOptions').hidden = !on;
   $('fixedIp').disabled = !on;
   $('useCurrent').disabled = !d.currentIp;
   $('saveDevice').disabled = deviceSaveRequest !== null || (on && !unchanged && (!value || result?.reason !== 'None'));
   $('ipHint').classList.toggle('invalid',!!error);
   text('ipStatus',status);
+  const needsRenewal = status === '待续租' || (status === '待保存' && value !== d.currentIp);
   text('ipHint',error || (status === '已匹配' ? '已确认设备正在使用固定 IP。' :
-    (status === '待续租' || status === '待保存') && !state.live ? '等待驱动就绪后，重连热点或等待 DHCP 续租。' :
-    status === '待续租' || status === '待保存' ? '设备需自动获取 IP。重连热点或等待 DHCP 续租。' : ''));
+    needsRenewal && !state.live ? '等待驱动就绪后，重连热点或等待 DHCP 续租。' :
+    needsRenewal ? '设备需自动获取 IP。重连热点或等待 DHCP 续租。' : ''));
 }
 function editAddress(useCurrent) {
   const d = state.devices.find(device => device.key === editing);

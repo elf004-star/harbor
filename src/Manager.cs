@@ -74,6 +74,7 @@ namespace Harbor
         int slotRevision;
         int SlotCapacity { get { return hotspot != null && hotspot.On ? hotspot.Capacity : 0; } }
         internal Rules CurrentRules { get { return rules; } }
+        public string HotspotAdapterId { get { return sessionAdapter; } }
         public static long Now { get { return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(); } }
 
         public Manager(string directory, Func<long> leaseClock = null)
@@ -93,7 +94,8 @@ namespace Harbor
             problem = error;
             long time = Now;
             string id = current != null && current.On && current.Adapter != null ? current.Adapter.Id : null;
-            if (filter != null && (filter.AdapterId != id || filter.Error != null))
+            string filterId = current != null && !current.On ? null : id ?? sessionAdapter;
+            if (filter != null && (filter.AdapterId != filterId || filter.Error != null))
             {
                 if (filter.Error != null)
                 {
@@ -111,9 +113,9 @@ namespace Harbor
             }
             if (current != null && current.On && id == null)
                 problem = "无法确认热点网卡，请检查 Windows 移动热点的网络共享";
-            if (id != null && filter == null && time >= retry)
+            if (filterId != null && filter == null && time >= retry)
             {
-                try { filter = new PacketFilter(id, rules); }
+                try { filter = new PacketFilter(filterId, rules); }
                 catch (Exception ex) { problem = ex.Message; retry = time + 5000; }
             }
             if (id != null && filter == null && String.IsNullOrEmpty(problem))
@@ -125,9 +127,10 @@ namespace Harbor
             var pool = current != null && current.On ? current.Pool : null;
             if ((current != null && !current.On) || (id != null && sessionAdapter != null && id != sessionAdapter) ||
                 (pool != null && sessionPool != null &&
-                    (pool.Gateway != sessionPool.Gateway || pool.Mask != sessionPool.Mask)))
+                    (pool.Network != sessionPool.Network || pool.Mask != sessionPool.Mask)))
             {
                 addresses.Leases.Clear();
+                dhcp.ClearRenewals();
                 observed.Clear();
                 sessionAdapter = null;
                 sessionPool = null;
@@ -135,7 +138,8 @@ namespace Harbor
             if (id != null) sessionAdapter = id;
             if (pool != null) sessionPool = pool;
             hotspot = current;
-            addresses.Pool = pool;
+            addresses.Pool = sessionPool;
+            addresses.Ready = pool != null && pool.NeighborsReady;
         }
 
         void UpdatePeers(Hotspot current, long time)
@@ -161,7 +165,7 @@ namespace Harbor
                     device.LastSeen = time;
                     if (peer.Name != "") device.Name = peer.Name;
                     device.Ip = peer.Ip;
-                    if (current.Pool != null)
+                    if (addresses.Ready)
                     {
                         // ICS can retain the old address until its lease expires.
                         // Prefer the address confirmed by local neighbour discovery.
@@ -219,7 +223,7 @@ namespace Harbor
             lock (addresses) issue = addresses.Check(edit.key, value);
             return json.Serialize(new {
                 type = "fixedIpPreview", request = edit.request, key = edit.key, address = value,
-                reason = issue.ToString(), issue = FixedAddresses.Explain(issue)
+                reason = issue.ToString(), state = FixedAddresses.BlockingState(issue), issue = FixedAddresses.Explain(issue)
             });
         }
 

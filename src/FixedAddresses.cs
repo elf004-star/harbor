@@ -14,6 +14,7 @@ namespace Harbor
     {
         public readonly LeaseBook Leases;
         public AddressPool Pool { get; set; }
+        public bool Ready { get; set; }
         readonly Dictionary<long, uint> reservations = new Dictionary<long, uint>();
 
         public FixedAddresses(LeaseBook leases)
@@ -42,36 +43,46 @@ namespace Harbor
         {
             if (String.IsNullOrEmpty(value)) return AddressIssue.None;
             uint address = AddressPool.Parse(value);
-            if (Pool == null) return AddressIssue.NetworkUnavailable;
+            if (!Ready) return AddressIssue.NetworkUnavailable;
             if (address == 0 && value != "0.0.0.0") return AddressIssue.InvalidAddress;
             return Check(key, address);
         }
 
         public AddressIssue Check(long key, uint address)
         {
-            if (Pool == null) return AddressIssue.NetworkUnavailable;
+            if (!Ready) return AddressIssue.NetworkUnavailable;
             if (address == Pool.Gateway) return AddressIssue.Gateway;
             if (address == Pool.Network || address == Pool.Broadcast) return AddressIssue.SubnetBoundary;
             if (!Pool.Usable(address)) return AddressIssue.OutsideSubnet;
-            if (reservations.Any(p => p.Key != key && p.Value == address)) return AddressIssue.Reserved;
+            if (ReservedForOther(key, address)) return AddressIssue.Reserved;
             if (Pool.Busy(address, key)) return AddressIssue.Neighbor;
             return Leases.Check(address, key);
         }
 
+        public bool ReservedForOther(long key, uint address)
+        {
+            return reservations.Any(p => p.Key != key && p.Value == address);
+        }
+
         public uint[] Confirmed(long key, bool online)
         {
-            return online && Pool != null ? Pool.AddressesOf(key) : new uint[0];
+            return online && Ready ? Pool.AddressesOf(key) : new uint[0];
         }
 
         public string Status(Device device, uint[] confirmed, AddressIssue issue)
         {
             if (String.IsNullOrEmpty(device.FixedIp)) return "automatic";
+            if (issue != AddressIssue.None) return BlockingState(issue);
+            if (!device.Online) return "offline";
+            if (confirmed.Contains(AddressPool.Parse(device.FixedIp))) return "matched";
+            return confirmed.Length == 1 ? "renew" : "unconfirmed";
+        }
+
+        public static string BlockingState(AddressIssue issue)
+        {
             switch (issue)
             {
-                case AddressIssue.None:
-                    if (!device.Online) return "offline";
-                    if (confirmed.Contains(AddressPool.Parse(device.FixedIp))) return "matched";
-                    return confirmed.Length == 1 ? "renew" : "unconfirmed";
+                case AddressIssue.None: return null;
                 case AddressIssue.Reserved:
                 case AddressIssue.Neighbor: return "conflict";
                 case AddressIssue.Offer:
