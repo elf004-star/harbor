@@ -48,6 +48,16 @@ $checks = @'
   }
 
   try {
+    snapshot(8,0,0);
+    preview(openSettings(),0,8,[1,2,3,4],[]);
+    const initialImpact = el('impact').textContent;
+    expect(initialImpact.includes('8') && initialImpact.includes('4'), 'Missing initial quota preview');
+    snapshot(8,0,1,{devices:devices.slice(0,3)});
+    expect(el('impact').textContent === initialImpact, 'Refresh interrupted the eight-slot preview');
+    preview(take('previewSlots'),1,8,[1,2,3],[]);
+    expect(el('impact').textContent.includes('3'), 'Refresh did not update the granted count');
+    el('settingsDialog').close();
+
     snapshot(0,3,0);
     openSettings(true,false,true);
     expect(el('autoHotspot').checked && !el('legacy').hidden, 'Existing watchdog was not shown');
@@ -79,11 +89,17 @@ $checks = @'
     expect(both.autoHotspot === true && both.autoPanel === false, 'Refresh replaced startup drafts');
     snapshot(0,3,1,{slotSaveRequest:both.request, message:'\u5df2\u4fdd\u5b58'});
 
-    snapshot(8,3,1);
+    snapshot(8,3,0);
     const older = openSettings();
-    preview(older,1,3,[1,2,3],[4]);
+    preview(older,0,3,[1,2,3],[4]);
     expect(el('impact').textContent.includes('Device 4'), 'Preview did not name the waiting device');
+    snapshot(8,3,1);
+    expect(el('impact').classList.contains('caution') && el('impact').textContent.includes('Device 4'),
+      'Refresh cleared the waiting list warning');
+    preview(take('previewSlots'),1,3,[1,2,3],[4]);
     el('plus').click();
+    expect(!el('impact').classList.contains('caution') && !el('impact').textContent.includes('Device 4'),
+      'Changing the quota retained a stale warning');
     const current = take('previewSlots');
     expect(current.slots === 4, 'Preview used a different draft');
     preview(current,1,4,[1,2,3,4],[]);
@@ -94,6 +110,7 @@ $checks = @'
 
     snapshot(8,3,2);
     const refreshed = take('previewSlots');
+    expect(el('impact').textContent === impact, 'Refresh interrupted the draft preview');
     preview(refreshed,2,4,[1,2,3,4],[]);
     const latestImpact = el('impact').textContent;
     preview(refreshed,1,3,[1,2,3],[4]);

@@ -186,6 +186,7 @@ function renderList() {
 
 function render(data) {
   const slotsChanged = state?.slotRevision !== data.slotRevision;
+  const sameQuota = state?.slotCapacity === data.slotCapacity && state?.slotSetting === data.slotSetting;
   state = data;
   const online = data.devices.filter(d => d.online);
   const n = online.length;
@@ -238,8 +239,9 @@ function render(data) {
   const slotReply = data.slotSaveRequest != null;
   const currentSave = slotReply && settingsOpen && data.slotSaveRequest === slotSaveRequest;
   if (currentSave) slotSaveRequest = null;
-  if (settingsOpen && slotsChanged && !(currentSave && data.message === '已保存')) requestSlotPreview();
-  else if (currentSave) renderSlotControls();
+  if (settingsOpen && slotsChanged && !(currentSave && data.message === '已保存')) {
+    requestSlotPreview({keepPreview: sameQuota});
+  } else if (currentSave) renderSlotControls();
   if (data.message && (!slotReply || currentSave) && (!deviceReply || currentDeviceSave)) {
     if (data.message === '已保存') {
       if (currentDeviceSave) $('deviceDialog').close();
@@ -453,10 +455,12 @@ function renderSlotControls() {
   text('slotHint',status + ' 高优先级设备先上网，同级按接入顺序排队。等待中的设备仍占用 Wi-Fi 连接位。');
 }
 
-function requestSlotPreview() {
+function requestSlotPreview({keepPreview = false} = {}) {
   renderSlotControls();
-  text('impact',state.slotCapacity ? '正在计算等待名单…' : '等待热点容量就绪');
-  $('impact').classList.remove('caution');
+  if (!keepPreview) {
+    text('impact',state.slotCapacity ? '正在计算等待名单…' : '等待热点容量就绪');
+    $('impact').classList.remove('caution');
+  }
   slotPreviewRequest = ++slotRequest;
   post('previewSlots',{...slotEdit(), request:slotPreviewRequest});
 }
@@ -466,8 +470,9 @@ function renderSlotPreview(data) {
       data.slotRevision !== state.slotRevision || !state.slotCapacity) return;
   const waiting = data.waiting.map(key => state.devices.find(d => d.key === key)).filter(Boolean);
   $('impact').classList.toggle('caution',!!waiting.length);
-  text('impact','预计生效名额 ' + data.slots + ' · ' + (waiting.length ?
-    '将等待名额 · ' + waiting.map(nameOf).join('、') : data.granted.length + ' 台设备可同时上网'));
+  const impact = '预计生效名额 ' + data.slots + ' · ' + (waiting.length ?
+    '将等待名额 · ' + waiting.map(nameOf).join('、') : data.granted.length + ' 台设备可同时上网');
+  if ($('impact').textContent !== impact) text('impact',impact);
 }
 
 function adjustSlots(step) {
