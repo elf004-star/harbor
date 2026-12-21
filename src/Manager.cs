@@ -49,6 +49,8 @@ namespace Harbor
         public long key { get; set; }
         public int? slots { get; set; }
         public bool? followCapacity { get; set; }
+        public bool? autoHotspot { get; set; }
+        public bool? autoPanel { get; set; }
         public int? request { get; set; }
         public int? priority { get; set; }
         public int? limit { get; set; }
@@ -234,10 +236,17 @@ namespace Harbor
             });
         }
 
-        public void Change(Edit edit)
+        public void Change(Edit edit, Action saveStartup = null)
         {
             if (edit.action == "slots")
             {
+                bool startupChanged = edit.autoHotspot.HasValue || edit.autoPanel.HasValue;
+                if (startupChanged && saveStartup == null) throw new InvalidOperationException("无法保存登录设置");
+                if (!edit.slots.HasValue && !edit.followCapacity.HasValue)
+                {
+                    if (startupChanged) saveStartup();
+                    return;
+                }
                 int capacity = SlotCapacity;
                 if (capacity == 0) throw new ArgumentException("等待热点容量就绪");
                 if (edit.slots.HasValue && (edit.slots < 1 || edit.slots > capacity))
@@ -245,6 +254,11 @@ namespace Harbor
                 int previous = history.Slots;
                 history.Slots = SlotSetting(edit);
                 try { Save(); } catch { history.Slots = previous; throw; }
+                if (startupChanged)
+                {
+                    try { saveStartup(); }
+                    catch { history.Slots = previous; Save(); throw; }
+                }
             }
             else if (edit.action == "device")
             {

@@ -141,6 +141,11 @@ dialog .identity { margin:16px 0 }
 #impact { margin-top:12px; font-size:13px; background:var(--soft); color:var(--accent); padding:12px; border-radius:9px; overflow-wrap:anywhere }
 #impact.caution { color:#925716; background:#fff6e3 }
 .settingsInfo { padding-top:17px; border-top:1px solid var(--line) }
+.switchLine { display:flex; align-items:center; justify-content:space-between; cursor:pointer }
+.switchLine:not(:first-child) { margin-top:15px }
+#legacy { margin-top:7px; color:var(--muted); font-weight:400; font-size:12px }
+#takeOver { color:var(--accent); font-weight:600 }
+#startupStatus { color:#b64038; overflow-wrap:anywhere }
 #openSystem { margin-top:10px }
 #quit { color:#b3434a; padding-left:0 }
 #toast { position:fixed; z-index:20; bottom:30px; left:50%; transform:translateX(-50%); font-size:14px; padding:11px 20px; max-width:90% }
@@ -148,17 +153,18 @@ dialog .identity { margin:16px 0 }
 .ipLine,.ipInput { display:flex; align-items:center; gap:10px }
 .ipLine { font-weight:600; cursor:pointer }
 #ipStatus { color:var(--muted); font-weight:400; font-size:12px }
-#fixedToggle { appearance:none; cursor:pointer; padding:3px; border-radius:20px; width:36px; background:#c7d0db; transition:background .15s }
-#fixedToggle::before { content:""; display:block; width:16px; height:16px; background:white; border-radius:50%; box-shadow:0 1px 3px #34415b30; transition:transform .15s }
-#fixedToggle:checked { background:var(--accent) }
-#fixedToggle:checked::before { transform:translateX(14px) }
+input[role=switch] { appearance:none; cursor:pointer; padding:3px; border-radius:20px; width:36px; background:#c7d0db; transition:background .15s }
+input[role=switch]::before { content:""; display:block; width:16px; height:16px; background:white; border-radius:50%; box-shadow:0 1px 3px #34415b30; transition:transform .15s }
+input[role=switch]:checked { background:var(--accent) }
+input[role=switch]:checked::before { transform:translateX(14px) }
+input[role=switch]:disabled { opacity:.5; cursor:default }
 .ipInput { margin-top:8px; border:1px solid #dfe5eb; border-radius:9px; padding:8px 12px }
 .ipInput:focus-within { border-color:#12a893; box-shadow:0 0 0 2px #12a8931a }
 #fixedIp { outline:none }
 #useCurrent { flex:none; color:var(--accent); font-size:12px }
 #ipHint { margin-top:5px }
 #ipHint.invalid,.detail.conflict { color:#b64038 }
-#deviceForm .actions { position:sticky; bottom:0; background:white; padding-bottom:18px; margin-bottom:-18px }
+form .actions { position:sticky; bottom:0; background:white; padding-bottom:18px; margin-bottom:-18px }
 @media (max-height:850px) {
   #deviceForm { padding:15px 24px 18px }
   #deviceForm .identity { margin:10px 0 }

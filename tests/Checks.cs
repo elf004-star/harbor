@@ -132,6 +132,18 @@ namespace Harbor
                     app.Sync(hotspot, "");
                     Expect((int)PanelState(app)["slots"] == 4, "Fixed quota did not respect reduced capacity");
                     app.Change(new Edit { action = "slots" });
+                    var combined = new Edit { action = "slots", slots = 2, autoPanel = true };
+                    try
+                    {
+                        app.Change(combined, () => { throw new UnauthorizedAccessException(); });
+                        throw new Exception("Startup failure was ignored");
+                    }
+                    catch (UnauthorizedAccessException) { }
+                    Expect((int)PanelState(app)["slotSetting"] == 6, "Startup failure changed the quota");
+                    app.Sync(new Hotspot { On = false }, "");
+                    bool applied = false;
+                    app.Change(new Edit { action = "slots", autoHotspot = true }, () => applied = true);
+                    Expect(applied, "Cannot enable automatic hotspot startup while offline");
                 }
                 using (var app = new Manager(dir))
                 {

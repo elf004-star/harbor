@@ -44,8 +44,20 @@ namespace Harbor
         }
 
         [STAThread]
-        static void Main()
+        static void Main(string[] options)
         {
+            // Scheduled maintenance must never signal a running panel or load WebView2.
+            if (options.Length == 1 && options[0] == StartupTasks.Watch)
+            {
+                Environment.ExitCode = Task.Run(() => HotspotWatchdog.Run()).GetAwaiter().GetResult();
+                return;
+            }
+            if (options.Length == 1 && options[0] == StartupTasks.DisableLegacy)
+            {
+                try { new StartupTasks().DisableLegacyTask(); }
+                catch (Exception) { Environment.ExitCode = 1; }
+                return;
+            }
             SetProcessDpiAwarenessContext(new IntPtr(-4));
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
@@ -261,6 +273,17 @@ namespace Harbor
                     Process.Start(new ProcessStartInfo("ms-settings:network-mobilehotspot") { UseShellExecute = true });
                     return;
                 }
+                if (edit.action == "readStartup")
+                {
+                    object result;
+                    try { result = new StartupTasks().Read(edit.request); }
+                    catch (Exception ex)
+                    {
+                        result = new { type = "startup", request = edit.request, error = ex.Message };
+                    }
+                    web.CoreWebView2.PostWebMessageAsJson(new JavaScriptSerializer().Serialize(result));
+                    return;
+                }
                 if (edit.action == "previewSlots")
                 {
                     if (!closing && ready)
@@ -275,7 +298,7 @@ namespace Harbor
                 }
                 if (edit.action == "slots") slotSaveRequest = edit.request;
                 if (edit.action == "device") deviceSaveRequest = edit.request;
-                manager.Change(edit);
+                manager.Change(edit, () => new StartupTasks().Apply(edit));
                 Send(false, "已保存", slotSaveRequest, deviceSaveRequest);
             }
             catch (Exception ex) { Send(false, "保存失败 · " + ex.Message, slotSaveRequest, deviceSaveRequest); }

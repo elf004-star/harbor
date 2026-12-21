@@ -102,6 +102,20 @@
     <p class="hint" id="slotHint"></p>
     <div id="impact"></div>
     <div class="settingsInfo">
+      <label class="switchLine">登录后自动开启移动热点
+        <input type="checkbox" role="switch" id="autoHotspot" aria-describedby="hotspotHint" disabled>
+      </label>
+      <p class="hint" id="hotspotHint">登录 1 分钟后开启，每小时检查一次。手动关闭后，下次检查会重新开启。</p>
+      <div id="legacy" hidden>
+        <span id="legacyHint"></span>
+        <button type="button" id="takeOver">改用 Harbor</button>
+      </div>
+      <label class="switchLine">登录后自动启动管理面板
+        <input type="checkbox" role="switch" id="autoPanel" disabled>
+      </label>
+      <p class="hint" id="startupStatus" role="status" hidden></p>
+    </div>
+    <div class="settingsInfo">
       <strong>计量与运行</strong>
       <p class="hint">按 MAC 地址在本机累计上下行流量。关闭窗口后在系统托盘继续运行，退出程序会停止计量并解除限速。</p>
       <button type="button" id="openSystem">Windows 移动热点设置<span data-icon="external"></span></button>

@@ -39,11 +39,48 @@ $checks = @'
   function preview(request, slotRevision, slots, granted, waiting) {
     send({ type: 'slotsPreview', request: request.request, slotRevision, slots, granted, waiting });
   }
+  function openSettings(autoHotspot = false, autoPanel = false, legacy = false) {
+    el('settings').click();
+    const preview = take('previewSlots');
+    const {request} = take('readStartup');
+    send({type:'startup', request, autoHotspot, autoPanel, legacy});
+    return preview;
+  }
 
   try {
+    snapshot(0,3,0);
+    openSettings(true,false,true);
+    expect(el('autoHotspot').checked && !el('legacy').hidden, 'Existing watchdog was not shown');
+    el('autoPanel').click();
+    el('saveSlots').click();
+    const panelOnly = take('slots');
+    expect(panelOnly.autoPanel && !('autoHotspot' in panelOnly) && !('slots' in panelOnly),
+      'Panel startup changed quota or migrated the existing task');
+    snapshot(0,3,0,{slotSaveRequest:panelOnly.request, message:'\u5df2\u4fdd\u5b58'});
+    openSettings(true,true,true);
+    el('takeOver').click();
+    el('saveSlots').click();
+    const migrate = take('slots');
+    expect(migrate.autoHotspot === true && !('autoPanel' in migrate), 'Missing explicit watchdog migration');
+    snapshot(0,3,0,{slotSaveRequest:migrate.request, message:'cancelled'});
+    expect(el('settingsDialog').open && !el('saveSlots').disabled, 'Migration could not be retried');
+    el('autoHotspot').click();
+    el('saveSlots').click();
+    const disable = take('slots');
+    expect(disable.autoHotspot === false, 'Turning off the legacy task was ignored');
+    snapshot(0,3,0,{slotSaveRequest:disable.request, message:'\u5df2\u4fdd\u5b58'});
+    openSettings(false,true);
+    el('autoHotspot').click();
+    el('autoPanel').click();
+    snapshot(0,3,1);
+    take('previewSlots');
+    el('saveSlots').click();
+    const both = take('slots');
+    expect(both.autoHotspot === true && both.autoPanel === false, 'Refresh replaced startup drafts');
+    snapshot(0,3,1,{slotSaveRequest:both.request, message:'\u5df2\u4fdd\u5b58'});
+
     snapshot(8,3,1);
-    el('settings').click();
-    const older = take('previewSlots');
+    const older = openSettings();
     preview(older,1,3,[1,2,3],[4]);
     expect(el('impact').textContent.includes('Device 4'), 'Preview did not name the waiting device');
     el('plus').click();
@@ -88,8 +125,7 @@ $checks = @'
 
     el('settingsDialog').close();
     snapshot(4,6,7);
-    el('settings').click();
-    const unchanged = take('previewSlots');
+    const unchanged = openSettings();
     expect(!('slots' in unchanged) && !('followCapacity' in unchanged), 'Unedited preview changed the saved quota');
     el('saveSlots').click();
     const saveUnchanged = take('slots');
@@ -98,8 +134,7 @@ $checks = @'
     expect(!el('settingsDialog').open, 'Successful save did not close the settings dialog');
 
     snapshot(4,3,9);
-    el('settings').click();
-    take('previewSlots');
+    openSettings();
     el('plus').click();
     const follow = take('previewSlots');
     expect(follow.followCapacity === true && !('slots' in follow), 'Choosing the capacity limit did not select follow mode');

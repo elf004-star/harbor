@@ -41,6 +41,7 @@ const total = (list, key) => list.reduce((sum,d) => sum + d[key], 0);
 let state, editing, tab = 'online', order = '', ascending = false, toastTimer;
 let addressPreview = null, addressRequest = 0, deviceSaveRequest = null;
 let slotDraft = null, slotRequest = 0, slotPreviewRequest = 0, slotSaveRequest = null;
+let startup = null, startupRequest = 0, takeOver = false;
 const historyPoints = [];
 const rows = new Map();
 
@@ -243,7 +244,7 @@ function render(data) {
     if (data.message === '已保存') {
       if (currentDeviceSave) $('deviceDialog').close();
       if (currentSave) $('settingsDialog').close();
-      showToast(data.live ? '设置已保存' : '设置已保存，等待计量服务就绪');
+      showToast(currentSave || data.live ? '设置已保存' : '设置已保存，等待计量服务就绪');
     } else {
       const open = document.querySelector('dialog[open]');
       (open || document.body).append($('toast'));
@@ -404,6 +405,29 @@ function slotEdit() {
   return { slots: slotDraft, followCapacity: false };
 }
 
+function startupEdit() {
+  const changes = {};
+  if (!startup) return changes;
+  if (takeOver || $('autoHotspot').checked !== startup.autoHotspot)
+    changes.autoHotspot = $('autoHotspot').checked;
+  if ($('autoPanel').checked !== startup.autoPanel)
+    changes.autoPanel = $('autoPanel').checked;
+  return changes;
+}
+
+function receiveStartup(data) {
+  if (!$('settingsDialog').open || data.request !== startupRequest) return;
+  if (data.error) {
+    text('startupStatus','无法读取登录设置 · ' + data.error);
+    $('startupStatus').hidden = false;
+    return;
+  }
+  startup = data;
+  $('autoHotspot').checked = data.autoHotspot;
+  $('autoPanel').checked = data.autoPanel;
+  renderSlotControls();
+}
+
 function renderSlotControls() {
   const capacity = state.slotCapacity;
   const selected = slotNumber();
@@ -412,7 +436,17 @@ function renderSlotControls() {
   text('seats',selected || '—');
   $('minus').disabled = saving || !capacity || selected <= 1;
   $('plus').disabled = saving || !capacity || selected >= capacity;
-  $('saveSlots').disabled = saving || !capacity || exceedsCapacity;
+  const startupOnly = slotDraft === null && Object.keys(startupEdit()).length > 0;
+  $('saveSlots').disabled = saving || (!capacity && !startupOnly) || exceedsCapacity;
+  $('autoHotspot').disabled = $('autoPanel').disabled = saving || !startup;
+  $('legacy').hidden = !startup?.legacy;
+  if (startup?.legacy) {
+    const enabled = $('autoHotspot').checked;
+    $('takeOver').hidden = !enabled || takeOver;
+    $('takeOver').disabled = saving;
+    text('legacyHint',!enabled ? '保存时需授权停用旧热点任务。' :
+      takeOver ? '保存时需授权停用旧任务，由 Harbor 接管。' : '当前由旧热点任务管理。');
+  }
   const status = !capacity ? '等待热点容量就绪。' :
     exceedsCapacity ? '当前最多可设为 ' + capacity + ' 台，已保留未保存的名额。' :
     (slotDraft ?? state.slotSetting) === 0 ? '跟随热点容量。' : '固定名额。';
@@ -445,8 +479,18 @@ $('settings').onclick = $('quota').onclick = () => {
   if (!state) return;
   slotDraft = null;
   slotSaveRequest = null;
+  startup = null;
+  takeOver = false;
+  $('startupStatus').hidden = true;
+  $('autoHotspot').checked = $('autoPanel').checked = false;
   $('settingsDialog').showModal();
   requestSlotPreview();
+  post('readStartup',{request:++startupRequest});
+};
+$('autoHotspot').onchange = $('autoPanel').onchange = renderSlotControls;
+$('takeOver').onclick = () => {
+  takeOver = true;
+  renderSlotControls();
 };
 $('minus').onclick = () => adjustSlots(-1);
 $('plus').onclick = () => adjustSlots(1);
@@ -455,7 +499,7 @@ $('settingsForm').onsubmit = e => {
   if ($('saveSlots').disabled) return;
   slotSaveRequest = ++slotRequest;
   renderSlotControls();
-  post('slots',{...slotEdit(), request:slotSaveRequest});
+  post('slots',{...slotEdit(), ...startupEdit(), request:slotSaveRequest});
 };
 $('windows').onclick = $('openSystem').onclick = () => post('settings');
 $('retry').onclick = () => post('refresh');
@@ -466,6 +510,7 @@ document.querySelectorAll('dialog').forEach(dialog => {
 });
 window.chrome.webview.addEventListener('message',e => {
   if (e.data.type === 'slotsPreview') renderSlotPreview(e.data);
+  else if (e.data.type === 'startup') receiveStartup(e.data);
   else if (e.data.type === 'fixedIpPreview') receiveAddressPreview(e.data);
   else render(e.data);
 });
