@@ -2,6 +2,24 @@
 
 Harbor 是一款 Windows 移动热点管理工具。你可以让它在登录后自动开启系统热点，查看每台设备的网速和流量，限制带宽，分配上网名额，或为常用设备保留固定 IP。
 
+## 下载和运行
+
+在 [GitHub Releases](https://github.com/elf004-star/harbor/releases/latest) 下载 [Harbor.exe](https://github.com/elf004-star/harbor/releases/latest/download/Harbor.exe)，保存到固定目录。按下方[环境要求](#准备环境)准备好运行环境和驱动，双击程序后按[首次连接](#首次连接)开启热点。
+
+程序未做代码签名。要核对下载内容，请同时下载同一版本的 `Harbor.exe.sha256`，在下载目录打开 PowerShell 运行以下命令。
+
+```powershell
+$expected = (Get-Content -LiteralPath .\Harbor.exe.sha256 -Raw).Split(' ')[0]
+if ((Get-FileHash -LiteralPath .\Harbor.exe -Algorithm SHA256).Hash -ne $expected) {
+    throw 'Harbor.exe SHA-256 校验失败'
+}
+```
+
+### 准备环境
+
+- Windows 11 x64、.NET Framework 4.8 和 Microsoft Edge WebView2 Runtime。
+- 流量计量、限速和固定 IP 需要 [Windows Packet Filter x64](https://github.com/wiresock/ndisapi/releases/tag/v3.6.2) 驱动。项目使用的版本为 3.6.2.1，驱动需绑定到热点使用的 Microsoft Wi-Fi Direct 虚拟网卡。
+
 ## 设备管理
 
 | 目标 | 操作 |
@@ -16,13 +34,6 @@ Harbor 是一款 Windows 移动热点管理工具。你可以让它在登录后�
 
 ## 从源码运行
 
-### 准备环境
-
-- Windows 11 x64、.NET Framework 4.8 和 Microsoft Edge WebView2 Runtime。
-- 流量计量、限速和固定 IP 需要 [Windows Packet Filter x64](https://github.com/wiresock/ndisapi/releases/tag/v3.6.2) 驱动。项目使用的版本为 3.6.2.1，驱动需绑定到热点使用的 Microsoft Wi-Fi Direct 虚拟网卡。
-
-### 构建和启动
-
 在 PowerShell 中运行以下命令。如果已经下载源码，直接在仓库根目录从第三行开始。
 
 ```powershell
@@ -34,7 +45,7 @@ Set-Location -LiteralPath harbor
 
 [构建脚本](build.ps1) 首次运行时会从 NuGet 下载并校验 [WebView2 SDK 1.0.4402.50](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4402.50)。加上 `-Test` 会先运行[自动化测试](tests/Checks.cs)，通过后在仓库根目录生成 `Harbor.exe`。重新编译前请先退出程序。
 
-### 首次连接
+## 首次连接
 
 1. 在 Windows「设置 → 网络和 Internet → 移动热点」中开启网络共享。
 2. 让手机或其他设备连接该热点。面板每 2 秒刷新设备列表，每秒更新网速。
@@ -72,3 +83,9 @@ Harbor 在热点网卡上统计收发字节，包含帧头和局域网通信，�
 用 PowerShell 的 `Get-FileHash -LiteralPath '安装包路径' -Algorithm SHA256` 校验下载的文件。项目使用的 Windows Packet Filter 3.6.2.1 x64 MSI 的 SHA-256 为 `9c388c0b7f189f7fa98720bae2caecf7d64f30910838b80b438ecf8956b8502c`。
 
 卸载前先退出 Harbor，再到 Windows「设置 → 应用 → 已安装的应用」中卸载 Windows Packet Filter x64。
+
+## 构建和发布
+
+[GitHub Actions](https://github.com/elf004-star/harbor/actions/workflows/harbor.yml) 在拉取请求、推送到 `main` 和推送 `v*` 标签时执行 `.\build.ps1 -Test` 和 `.\tests\PanelChecks.ps1`。通过后可在运行记录下载 `Harbor-win-x64` 构建产物，保留 7 天。
+
+发布正式版时，更新 [AssemblyVersion](src/AssemblyInfo.cs) 为 `X.Y.Z.0`，并添加 `docs/releases/vX.Y.Z.md` 作为发布说明。等目标提交在 `main` 上通过检查后，给该提交打上 `vX.Y.Z` 标签并推送。工作流会重新测试和构建，检查标签与程序版本一致，再校验并发布该次构建的 `Harbor.exe` 和 `Harbor.exe.sha256`。

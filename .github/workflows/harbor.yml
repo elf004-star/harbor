@@ -1,0 +1,62 @@
+name: Harbor CI/CD
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run C# checks and build Windows x64
+        run: ./build.ps1 -Test
+      - name: Test the panel in Edge
+        run: ./tests/PanelChecks.ps1
+      - name: Verify version and prepare release assets
+        shell: pwsh
+        run: |
+          $version = [Reflection.AssemblyName]::GetAssemblyName("$PWD/Harbor.exe").Version
+          $tag = "v" + $version.ToString(3)
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne $tag) {
+            throw "Expected tag $tag for this build"
+          }
+          Copy-Item -LiteralPath "docs/releases/$tag.md" -Destination notes.md
+          $hash = (Get-FileHash -LiteralPath Harbor.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  Harbor.exe" | Set-Content -LiteralPath Harbor.exe.sha256 -Encoding ascii
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Harbor-win-x64
+          path: |
+            Harbor.exe
+            Harbor.exe.sha256
+            notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Harbor-win-x64
+      - name: Verify and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check Harbor.exe.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Harbor $GITHUB_REF_NAME" --notes-file notes.md Harbor.exe Harbor.exe.sha256
