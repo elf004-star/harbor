@@ -80,7 +80,7 @@
       <div class="chooser" id="speedChoice">
         <button type="button" data-value="-1">不限速</button><button type="button" data-value="1">自定义</button><button type="button" data-value="0">暂停上网</button>
       </div>
-      <div id="capBox" hidden><input type="number" id="speed" min="0" max="10000" step="0.001" aria-label="速度上限"><span>Mbps</span></div>
+      <div class="capBox" hidden><input type="number" id="speed" min="0" max="10000" step="0.001" aria-label="速度上限"><span>Mbps</span></div>
       <p class="hint" id="speedHint"></p>
     </fieldset>
     <fieldset><legend>上网优先级</legend>
@@ -101,6 +101,13 @@
     </div></div>
     <p class="hint" id="slotHint"></p>
     <div id="impact"></div>
+    <fieldset id="newDeviceSettings"><legend>陌生设备的速度上限</legend>
+      <div class="chooser" id="newSpeedChoice">
+        <button type="button" data-value="-1">不限速</button><button type="button" data-value="1">自定义</button><button type="button" data-value="0">暂停上网</button>
+      </div>
+      <div class="capBox" hidden><input type="number" id="newSpeed" min="0" max="10000" step="0.001" aria-label="陌生设备的速度上限"><span>Mbps</span></div>
+      <p class="hint">仅对首次连接的 MAC 地址生效。已记录的设备重连时沿用各自的设置。</p>
+    </fieldset>
     <div class="settingsInfo">
       <label class="switchLine">登录后自动开启移动热点
         <input type="checkbox" role="switch" id="autoHotspot" aria-describedby="hotspotHint" disabled>

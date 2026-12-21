@@ -26,7 +26,7 @@ $checks = @'
   function snapshot(capacity, slotSetting, slotRevision, response = {}) {
     send({
       on: capacity > 0, capacity, slotCapacity: capacity, slotSetting, slotRevision,
-      slots: Math.min(capacity,slotSetting || capacity), devices,
+      slots: Math.min(capacity,slotSetting || capacity), devices, newDeviceLimit: -1,
       live: false, sample: false, issue: '', time: 0, since: 0, message: '',
       ...response
     });
@@ -48,6 +48,44 @@ $checks = @'
   }
 
   try {
+    snapshot(0,3,0);
+    openSettings();
+    const newSpeed = el('newSpeed');
+    const chooseLimit = value => el('newSpeedChoice').querySelector('[data-value="' + value + '"]').click();
+    expect(el('newSpeedChoice').dataset.choice === '-1' && newSpeed.disabled, 'Expected unlimited for legacy settings');
+    chooseLimit(1);
+    expect(newSpeed.valueAsNumber === 0.2 && !newSpeed.disabled, 'Missing custom 0.2 Mbps default');
+    el('saveSlots').click();
+    const custom = take('slots');
+    expect(custom.newDeviceLimit === 200 && !('slots' in custom), 'Offline limit did not save independently');
+    snapshot(0,3,1,{slotSaveRequest:custom.request, newDeviceLimit:200, message:'\u5df2\u4fdd\u5b58'});
+    openSettings();
+    expect(newSpeed.valueAsNumber === 0.2 && !newSpeed.disabled, 'Saved limit not restored');
+    newSpeed.value = '0.375';
+    newSpeed.dispatchEvent(new Event('input'));
+    snapshot(0,3,2,{newDeviceLimit:200});
+    take('previewSlots');
+    el('saveSlots').click();
+    const edited = take('slots');
+    expect(edited.newDeviceLimit === 375, 'Refresh replaced the custom limit draft');
+    snapshot(0,3,2,{slotSaveRequest:edited.request, newDeviceLimit:200, message:'Save failed'});
+    expect(newSpeed.valueAsNumber === 0.375 && !el('saveSlots').disabled, 'Save failure lost the custom limit');
+    newSpeed.value = '-1';
+    el('saveSlots').click();
+    expect(messages.length === 0, 'Invalid custom limit submitted');
+    chooseLimit(0);
+    el('saveSlots').click();
+    const pause = take('slots');
+    expect(pause.newDeviceLimit === 0, 'Pause did not disable the invalid input');
+    snapshot(0,3,3,{slotSaveRequest:pause.request, newDeviceLimit:0, message:'\u5df2\u4fdd\u5b58'});
+    openSettings();
+    expect(el('newSpeedChoice').dataset.choice === '0', 'Saved pause not restored');
+    chooseLimit(-1);
+    el('saveSlots').click();
+    const unlimited = take('slots');
+    expect(unlimited.newDeviceLimit === -1, 'Unlimited did not clear the pause');
+    snapshot(0,3,4,{slotSaveRequest:unlimited.request, message:'\u5df2\u4fdd\u5b58'});
+
     snapshot(8,0,0);
     preview(openSettings(),0,8,[1,2,3,4],[]);
     const initialImpact = el('impact').textContent;
@@ -64,7 +102,7 @@ $checks = @'
     el('autoPanel').click();
     el('saveSlots').click();
     const panelOnly = take('slots');
-    expect(panelOnly.autoPanel && !('autoHotspot' in panelOnly) && !('slots' in panelOnly),
+    expect(panelOnly.autoPanel && !('autoHotspot' in panelOnly) && !('slots' in panelOnly) && !('newDeviceLimit' in panelOnly),
       'Panel startup changed quota or migrated the existing task');
     snapshot(0,3,0,{slotSaveRequest:panelOnly.request, message:'\u5df2\u4fdd\u5b58'});
     openSettings(true,true,true);

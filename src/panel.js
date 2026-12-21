@@ -284,19 +284,27 @@ function choose(group,choice) {
     btn.classList.toggle('active',on);
     btn.setAttribute('aria-pressed',String(on));
   }
+  const speed = el.parentElement.querySelector('.capBox input');
+  if (speed) {
+    speed.parentElement.hidden = choice !== 1;
+    speed.disabled = choice !== 1;
+    speed.required = choice === 1;
+  }
   if (group === 'speedChoice') {
-    $('capBox').hidden = choice !== 1;
-    $('speed').disabled = choice !== 1;
-    $('speed').required = choice === 1;
     text('speedHint',choice === 0 ? '暂停上网会释放名额，设备仍保持 Wi-Fi 连接。' :
       choice === 1 ? '上传和下载合计，0 表示暂停。1 Mbps 约为 125 KB/s。' : '设备可使用当前可用带宽。');
   }
 }
-for (const group of ['priorityChoice','speedChoice']) {
+function speedLimit(input) {
+  const choice = Number($(input + 'Choice').dataset.choice);
+  return choice === 1 ? Math.round($(input).valueAsNumber * 1000) : choice;
+}
+for (const group of ['priorityChoice','speedChoice','newSpeedChoice']) {
   $(group).onclick = e => {
     if (!e.target.dataset.value) return;
     choose(group,Number(e.target.dataset.value));
-    if (group === 'speedChoice' && !$('speed').disabled) $('speed').select();
+    if (group === 'newSpeedChoice') renderSlotControls();
+    $(group).parentElement.querySelector('.capBox input:enabled')?.select();
   };
 }
 function reservationLabel(status) {
@@ -387,8 +395,7 @@ function manage(key) {
 }
 $('deviceForm').onsubmit = e => {
   e.preventDefault();
-  const choice = Number($('speedChoice').dataset.choice);
-  const limit = choice === 1 ? Math.round($('speed').valueAsNumber * 1000) : choice;
+  const limit = speedLimit('speed');
   if ($('saveDevice').disabled) return;
   const fixedIp = $('fixedToggle').checked ? $('fixedIp').value.trim() : '';
   deviceSaveRequest = ++addressRequest;
@@ -438,8 +445,10 @@ function renderSlotControls() {
   text('seats',selected || '—');
   $('minus').disabled = saving || !capacity || selected <= 1;
   $('plus').disabled = saving || !capacity || selected >= capacity;
-  const startupOnly = slotDraft === null && Object.keys(startupEdit()).length > 0;
-  $('saveSlots').disabled = saving || (!capacity && !startupOnly) || exceedsCapacity;
+  const offlineEdit = slotDraft === null &&
+    (speedLimit('newSpeed') !== state.newDeviceLimit || Object.keys(startupEdit()).length > 0);
+  $('saveSlots').disabled = saving || (!capacity && !offlineEdit) || exceedsCapacity;
+  $('newDeviceSettings').disabled = saving;
   $('autoHotspot').disabled = $('autoPanel').disabled = saving || !startup;
   $('legacy').hidden = !startup?.legacy;
   if (startup?.legacy) {
@@ -488,11 +497,14 @@ $('settings').onclick = $('quota').onclick = () => {
   takeOver = false;
   $('startupStatus').hidden = true;
   $('autoHotspot').checked = $('autoPanel').checked = false;
+  $('newSpeed').value = state.newDeviceLimit > 0 ? state.newDeviceLimit / 1000 : 0.2;
+  choose('newSpeedChoice',Math.sign(state.newDeviceLimit));
   $('settingsDialog').showModal();
   requestSlotPreview();
   post('readStartup',{request:++startupRequest});
 };
 $('autoHotspot').onchange = $('autoPanel').onchange = renderSlotControls;
+$('newSpeed').oninput = renderSlotControls;
 $('takeOver').onclick = () => {
   takeOver = true;
   renderSlotControls();
@@ -502,9 +514,12 @@ $('plus').onclick = () => adjustSlots(1);
 $('settingsForm').onsubmit = e => {
   e.preventDefault();
   if ($('saveSlots').disabled) return;
+  const changes = {...slotEdit(), ...startupEdit()};
+  const limit = speedLimit('newSpeed');
+  if (limit !== state.newDeviceLimit) changes.newDeviceLimit = limit;
   slotSaveRequest = ++slotRequest;
   renderSlotControls();
-  post('slots',{...slotEdit(), ...startupEdit(), request:slotSaveRequest});
+  post('slots',{...changes, request:slotSaveRequest});
 };
 $('windows').onclick = $('openSystem').onclick = () => post('settings');
 $('retry').onclick = () => post('refresh');

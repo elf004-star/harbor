@@ -132,7 +132,7 @@ namespace Harbor
                     app.Sync(hotspot, "");
                     Expect((int)PanelState(app)["slots"] == 4, "Fixed quota did not respect reduced capacity");
                     app.Change(new Edit { action = "slots" });
-                    var combined = new Edit { action = "slots", slots = 2, autoPanel = true };
+                    var combined = new Edit { action = "slots", slots = 2, newDeviceLimit = 0, autoPanel = true };
                     try
                     {
                         app.Change(combined, () => { throw new UnauthorizedAccessException(); });
@@ -140,6 +140,7 @@ namespace Harbor
                     }
                     catch (UnauthorizedAccessException) { }
                     Expect((int)PanelState(app)["slotSetting"] == 6, "Startup failure changed the quota");
+                    Expect((int)PanelState(app)["newDeviceLimit"] == -1, "Startup failure changed the new device limit");
                     app.Sync(new Hotspot { On = false }, "");
                     bool applied = false;
                     app.Change(new Edit { action = "slots", autoHotspot = true }, () => applied = true);
@@ -192,6 +193,71 @@ namespace Harbor
         static Edit DeviceEdit(long key, string alias, int priority, int limit)
         {
             return new Edit { action = "device", key = key, alias = alias, priority = priority, limit = limit };
+        }
+
+        static void CheckNewDeviceLimit()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "Harbor-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            var hotspot = new Hotspot { On = true, Capacity = 4 };
+            hotspot.Peers.Add(new Peer { Key = 1, Name = "", Ip = "" });
+            try
+            {
+                File.WriteAllText(Path.Combine(dir, "devices.json"), "{\"Slots\":3,\"Devices\":[]}");
+                using (var app = new Manager(dir))
+                {
+                    app.Sync(hotspot, "");
+                    Expect(app.CurrentRules.Lanes[1].Kbps == -1, "Legacy settings restricted new devices");
+                    app.Sync(new Hotspot { On = false }, "");
+                    app.Change(new Edit { action = "slots", newDeviceLimit = 200 });
+                    foreach (int bad in new[] { -2, 10000001 })
+                    {
+                        try
+                        {
+                            app.Change(new Edit { action = "slots", newDeviceLimit = bad });
+                            throw new Exception("Invalid new device limit was accepted");
+                        }
+                        catch (ArgumentException) { }
+                    }
+                }
+                using (var app = new Manager(dir))
+                {
+                    Expect((int)PanelState(app)["newDeviceLimit"] == 200 && (int)PanelState(app)["slotSetting"] == 3,
+                        "Offline save lost the limit or changed the quota");
+                    var rules = app.CurrentRules;
+                    Expect(rules.Control && rules.BlockUntilSync(2) && !rules.BlockUntilSync(1) &&
+                        !rules.BlockUntilSync(0xffffffffffffL), "Joining client policy confused new, known or broadcast traffic");
+                    rules.Observed.Touch(2);
+                    app.Sync(hotspot, "");
+                    Expect(app.CurrentRules.Lanes[1].Kbps == -1 && app.CurrentRules.Lanes[2].Kbps == 200,
+                        "Observed client did not receive its own limit");
+                    app.Change(DeviceEdit(2, "", 1, 750));
+                    app.Change(new Edit { action = "slots", newDeviceLimit = 0 });
+                    hotspot.Peers.Add(new Peer { Key = 3, Name = "", Ip = "" });
+                    app.Sync(hotspot, "");
+                    var state = PanelState(app);
+                    Expect(app.CurrentRules.Lanes[3].Kbps == 0 && !SeatKeys(state, "granted").Contains(3L) &&
+                        !SeatKeys(state, "waiting").Contains(3L), "Paused new device took a seat or queued");
+                }
+                using (var app = new Manager(dir))
+                {
+                    app.Change(new Edit { action = "slots", newDeviceLimit = -1 });
+                    Expect(app.CurrentRules.BlockUntilSync(3) && !app.CurrentRules.BlockUntilSync(4),
+                        "Changing the default lifted an existing pause before reconnect");
+                    hotspot.Peers.Add(new Peer { Key = 2, Name = "", Ip = "" });
+                    hotspot.Peers.Add(new Peer { Key = 4, Name = "", Ip = "" });
+                    app.Sync(hotspot, "");
+                    var lanes = app.CurrentRules.Lanes;
+                    Expect(lanes[2].Kbps == 750 && DeviceNumber(app, 3, "limit") == 0 && lanes[4].Kbps == -1,
+                        "Reconnection overwrote a saved limit or applied a stale default");
+                }
+            }
+            finally
+            {
+                File.Delete(Path.Combine(dir, "devices.json"));
+                File.Delete(Path.Combine(dir, "devices.json.tmp"));
+                Directory.Delete(dir);
+            }
         }
 
         static void CheckRuleUpdates()
@@ -936,6 +1002,7 @@ namespace Harbor
                 CheckSeats();
                 CheckSeatSettings();
                 CheckSeatPreview();
+                CheckNewDeviceLimit();
                 CheckRuleUpdates();
                 CheckPacing();
                 CheckDhcp();

@@ -113,12 +113,27 @@ namespace Harbor
         public readonly Dhcp Reservations;
         public readonly ObservedClients Observed;
 
-        public Rules(Dictionary<long, Lane> lanes, Dhcp reservations = null, ObservedClients observed = null)
+        readonly int newDeviceLimit;
+        readonly Dictionary<long, int> offlineLimits;
+
+        public Rules(Dictionary<long, Lane> lanes, Dhcp reservations, ObservedClients observed,
+            int newDeviceLimit, Dictionary<long, int> offlineLimits)
         {
             Lanes = lanes;
             Reservations = reservations;
             Observed = observed;
-            Control = reservations != null || lanes.Values.Any(lane => lane.Kbps >= 0);
+            this.newDeviceLimit = newDeviceLimit;
+            this.offlineLimits = offlineLimits;
+            Control = reservations != null || newDeviceLimit >= 0 || offlineLimits.Values.Any(limit => limit >= 0)
+                || lanes.Values.Any(lane => lane.Kbps >= 0);
+        }
+
+        // A joining client can send data before the next peer snapshot assigns a lane.
+        public bool BlockUntilSync(long key)
+        {
+            if (!ObservedClients.Client(key)) return false;
+            int limit;
+            return (offlineLimits.TryGetValue(key, out limit) ? limit : newDeviceLimit) >= 0;
         }
     }
 }

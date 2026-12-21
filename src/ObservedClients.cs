@@ -17,7 +17,7 @@ namespace Harbor
 
         readonly Dictionary<long, Entry> clients = new Dictionary<long, Entry>();
 
-        static bool Client(long key)
+        internal static bool Client(long key)
         {
             return key > 0 && (key & 0x010000000000L) == 0;
         }

@@ -212,10 +212,15 @@ namespace Harbor
                 if (rules.Control) Forward(packet, down);
                 return;
             }
-            Lane lane;
-            if (!rules.Lanes.TryGetValue(key, out lane) || Management(type, frame, length))
+            if (Management(type, frame, length))
             {
                 if (rules.Control) Forward(packet, down);
+                return;
+            }
+            Lane lane;
+            if (!rules.Lanes.TryGetValue(key, out lane))
+            {
+                if (rules.Control && !rules.BlockUntilSync(key)) Forward(packet, down);
                 return;
             }
             if (!rules.Control)

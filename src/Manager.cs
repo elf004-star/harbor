@@ -36,6 +36,7 @@ namespace Harbor
     internal sealed class History
     {
         public int Slots;
+        public int NewDeviceLimit = -1;
         public string Day;
         public long Since;
         public List<Device> Devices = new List<Device>();
@@ -48,6 +49,7 @@ namespace Harbor
         public string fixedIp { get; set; }
         public long key { get; set; }
         public int? slots { get; set; }
+        public int? newDeviceLimit { get; set; }
         public bool? followCapacity { get; set; }
         public bool? autoHotspot { get; set; }
         public bool? autoPanel { get; set; }
@@ -88,8 +90,7 @@ namespace Harbor
             addresses = new FixedAddresses(new LeaseBook(leaseClock));
             dhcp = new Dhcp(addresses, observed);
             foreach (Device d in history.Devices) addresses.Reserve(d.Key, d.FixedIp);
-            rules = new Rules(new Dictionary<long, Lane>(), null, observed);
-            seats = SeatAllocation.Calculate(history.Devices, history.Slots, SlotCapacity);
+            UpdateRules();
         }
 
         public void Sync(Hotspot current, string error)
@@ -165,7 +166,7 @@ namespace Harbor
                     Device device = history.Devices.Find(d => d.Key == peer.Key);
                     if (device == null)
                     {
-                        device = new Device { Key = peer.Key };
+                        device = new Device { Key = peer.Key, Limit = history.NewDeviceLimit };
                         history.Devices.Add(device);
                     }
                     if (!device.Online && (device.Arrival == 0 || lastSample > 0 || time - device.LastSeen > 5000))
@@ -197,15 +198,21 @@ namespace Harbor
             seats = SeatAllocation.Calculate(history.Devices, history.Slots, SlotCapacity);
             slotRevision++;
             var map = new Dictionary<long, Lane>();
+            var offlineLimits = new Dictionary<long, int>();
             foreach (Device d in history.Devices)
             {
-                if (!d.Online) { d.Lane = null; continue; }
+                if (!d.Online)
+                {
+                    d.Lane = null;
+                    offlineLimits[d.Key] = d.Limit;
+                    continue;
+                }
                 int kbps = seats.Granted.Contains(d.Key) ? d.Limit : 0;
                 if (d.Lane == null || d.Lane.Kbps != kbps) d.Lane = new Lane(d.Meter, kbps);
                 map.Add(d.Key, d.Lane);
             }
             // Track Windows Offers even before the first reservation is saved.
-            rules = new Rules(map, addresses.Pool == null ? null : dhcp, observed);
+            rules = new Rules(map, addresses.Pool == null ? null : dhcp, observed, history.NewDeviceLimit, offlineLimits);
             if (filter != null) filter.Update(rules);
         }
 
@@ -236,28 +243,45 @@ namespace Harbor
             });
         }
 
+        static bool ValidLimit(int? limit)
+        {
+            return limit >= -1 && limit <= 10000000;
+        }
+
         public void Change(Edit edit, Action saveStartup = null)
         {
             if (edit.action == "slots")
             {
                 bool startupChanged = edit.autoHotspot.HasValue || edit.autoPanel.HasValue;
                 if (startupChanged && saveStartup == null) throw new InvalidOperationException("无法保存登录设置");
-                if (!edit.slots.HasValue && !edit.followCapacity.HasValue)
+                bool quotaChanged = edit.slots.HasValue || edit.followCapacity.HasValue;
+                if (!quotaChanged && !edit.newDeviceLimit.HasValue)
                 {
                     if (startupChanged) saveStartup();
                     return;
                 }
                 int capacity = SlotCapacity;
-                if (capacity == 0) throw new ArgumentException("等待热点容量就绪");
+                if (quotaChanged && capacity == 0) throw new ArgumentException("等待热点容量就绪");
                 if (edit.slots.HasValue && (edit.slots < 1 || edit.slots > capacity))
                     throw new ArgumentException("当前最多可设为 " + capacity + " 台，请重新选择上网名额");
-                int previous = history.Slots;
-                history.Slots = SlotSetting(edit);
-                try { Save(); } catch { history.Slots = previous; throw; }
-                if (startupChanged)
+                if (edit.newDeviceLimit.HasValue && !ValidLimit(edit.newDeviceLimit))
+                    throw new ArgumentException("请检查陌生设备的速度上限");
+                int previousSlots = history.Slots, previousLimit = history.NewDeviceLimit;
+                if (quotaChanged) history.Slots = SlotSetting(edit);
+                if (edit.newDeviceLimit.HasValue) history.NewDeviceLimit = edit.newDeviceLimit.Value;
+                bool saved = false;
+                try
                 {
-                    try { saveStartup(); }
-                    catch { history.Slots = previous; Save(); throw; }
+                    Save();
+                    saved = true;
+                    if (startupChanged) saveStartup();
+                }
+                catch
+                {
+                    history.Slots = previousSlots;
+                    history.NewDeviceLimit = previousLimit;
+                    if (saved) Save();
+                    throw;
                 }
             }
             else if (edit.action == "device")
@@ -265,7 +289,7 @@ namespace Harbor
                 Device device = history.Devices.Find(d => d.Key == edit.key);
                 if (device == null || edit.alias == null || edit.alias.Length > 32 ||
                     !edit.priority.HasValue || edit.priority < 0 || edit.priority > 2 ||
-                    !edit.limit.HasValue || edit.limit < -1 || edit.limit > 10000000)
+                    !ValidLimit(edit.limit))
                     throw new ArgumentException("请检查设备备注、优先级和限速值");
                 lock (addresses) SaveDevice(device, edit);
             }
@@ -363,6 +387,7 @@ namespace Harbor
                 ssid = on ? hotspot.Ssid : "", capacity = hotspot == null ? 0 : hotspot.Capacity,
                 clientCount = on ? hotspot.ClientCount : null,
                 slots = seats.Effective, slotSetting = history.Slots, slotCapacity = SlotCapacity,
+                newDeviceLimit = history.NewDeviceLimit,
                 slotRevision = slotRevision, slotSaveRequest = slotSaveRequest, deviceSaveRequest = deviceSaveRequest,
                 granted = seats.Granted, waiting = seats.Waiting,
                 devices = devices, since = history.Since, time = Now
