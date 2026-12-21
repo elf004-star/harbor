@@ -23,7 +23,7 @@ $sources = @(Get-ChildItem -LiteralPath "$root\src" -Filter '*.cs' | ForEach-Obj
 $refs = @("/r:$metadata\Windows.Networking.winmd", "/r:$metadata\Windows.Foundation.winmd",
           "/r:$framework\System.Runtime.dll", "/r:$framework\System.Runtime.WindowsRuntime.dll",
           "/r:$framework\System.Runtime.InteropServices.WindowsRuntime.dll")
-$resources = @()
+$resources = @("/resource:$root\LICENSE,Harbor.LICENSE.txt")
 foreach ($lib in 'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll') {
     $refs += "/r:$Sdk\lib\net462\$lib"
     $resources += "/resource:$Sdk\lib\net462\$lib,$lib"

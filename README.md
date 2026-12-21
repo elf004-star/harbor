@@ -88,4 +88,8 @@ Harbor 在热点网卡上统计收发字节，包含帧头和局域网通信，�
 
 [GitHub Actions](https://github.com/elf004-star/harbor/actions/workflows/harbor.yml) 在拉取请求、推送到 `main` 和推送 `v*` 标签时执行 `.\build.ps1 -Test` 和 `.\tests\PanelChecks.ps1`。通过后可在运行记录下载 `Harbor-win-x64` 构建产物，保留 7 天。
 
-发布正式版时，更新 [AssemblyVersion](src/AssemblyInfo.cs) 为 `X.Y.Z.0`，并添加 `docs/releases/vX.Y.Z.md` 作为发布说明。等目标提交在 `main` 上通过检查后，给该提交打上 `vX.Y.Z` 标签并推送。工作流会重新测试和构建，检查标签与程序版本一致，再校验并发布该次构建的 `Harbor.exe` 和 `Harbor.exe.sha256`。
+发布正式版时，更新 [AssemblyVersion](src/AssemblyInfo.cs) 为 `X.Y.Z.0`，并添加 `docs/releases/vX.Y.Z.md` 作为发布说明。等目标提交在 `main` 上通过检查后，给该提交打上 `vX.Y.Z` 标签并推送。工作流会重新测试和构建，检查标签与程序版本一致，再校验并发布该次构建的 `Harbor.exe`、`Harbor.exe.sha256` 和 `LICENSE`。
+
+## 许可证
+
+Harbor 采用 [MIT 许可证](LICENSE)。第三方组件保留各自的许可证和版权声明。

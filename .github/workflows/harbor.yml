@@ -38,6 +38,7 @@ jobs:
           path: |
             Harbor.exe
             Harbor.exe.sha256
+            LICENSE
             notes.md
           if-no-files-found: error
           retention-days: 7
@@ -59,4 +60,4 @@ jobs:
         run: |
           sha256sum --check Harbor.exe.sha256
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Harbor $GITHUB_REF_NAME" --notes-file notes.md Harbor.exe Harbor.exe.sha256
+            --title "Harbor $GITHUB_REF_NAME" --notes-file notes.md Harbor.exe Harbor.exe.sha256 LICENSE
