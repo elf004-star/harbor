@@ -50,6 +50,13 @@ namespace Harbor
             last = now;
         }
 
+        // A frame larger than the bucket goes out once the bucket is full. The
+        // resulting debt delays later frames, so the average rate still holds.
+        double Required(int length)
+        {
+            return Math.Min(length, burst);
+        }
+
         bool HasSpace(int length)
         {
             return Kbps > 0 && queued + length <= Math.Min(2097152, Math.Max(6144, bytesPerSecond * 0.25));
@@ -72,7 +79,7 @@ namespace Harbor
             if (frames.Count == 0)
             {
                 Refill(now);
-                if (credit >= length)
+                if (credit >= Required(length))
                 {
                     SendAndMeter(down, length, send);
                     credit -= length;
@@ -90,8 +97,8 @@ namespace Harbor
             {
                 Refill(now);
                 Frame frame = frames.Peek();
-                if (credit < frame.Length)
-                    return (int)Math.Ceiling((frame.Length - credit) * 1000 / bytesPerSecond);
+                if (credit < Required(frame.Length))
+                    return (int)Math.Ceiling((Required(frame.Length) - credit) * 1000 / bytesPerSecond);
                 frames.Dequeue();
                 queued -= frame.Length;
                 SendAndMeter(frame.Down, frame.Length, () => send(frame.Data, frame.Length, frame.Down));

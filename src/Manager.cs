@@ -62,7 +62,7 @@ namespace Harbor
     {
         readonly string path;
         readonly History history;
-        readonly JavaScriptSerializer json = new JavaScriptSerializer();
+        readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = Int32.MaxValue };
         readonly Stopwatch clock = Stopwatch.StartNew();
         readonly ObservedClients observed = new ObservedClients();
         HashSet<long> windowsPeers = new HashSet<long>();
@@ -79,14 +79,14 @@ namespace Harbor
         int slotRevision;
         int SlotCapacity { get { return hotspot != null && hotspot.On ? hotspot.Capacity : 0; } }
         internal Rules CurrentRules { get { return rules; } }
+        public string LoadNotice { get; private set; }
         public string HotspotAdapterId { get { return sessionAdapter; } }
         public static long Now { get { return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(); } }
 
         public Manager(string directory, Func<long> leaseClock = null)
         {
             path = Path.Combine(directory, "devices.json");
-            history = File.Exists(path) ? json.Deserialize<History>(File.ReadAllText(path)) : new History();
-            if (history == null || history.Devices == null) throw new InvalidDataException("设备记录损坏");
+            history = Load();
             addresses = new FixedAddresses(new LeaseBook(leaseClock));
             dhcp = new Dhcp(addresses, observed);
             foreach (Device d in history.Devices) addresses.Reserve(d.Key, d.FixedIp);
@@ -112,7 +112,7 @@ namespace Harbor
             lock (addresses)
             {
                 UpdateAddressSession(current, id);
-                UpdatePeers(current, time);
+                UpdatePeers(current != null, time);
                 UpdateRules();
             }
             if (current != null && current.On && id == null)
@@ -142,22 +142,23 @@ namespace Harbor
             }
             if (id != null) sessionAdapter = id;
             if (pool != null) sessionPool = pool;
-            hotspot = current;
+            // A failed read says nothing about the clients, so keep the last known state.
+            hotspot = current ?? hotspot;
             addresses.Pool = sessionPool;
             addresses.Ready = pool != null && pool.NeighborsReady;
         }
 
-        void UpdatePeers(Hotspot current, long time)
+        void UpdatePeers(bool fresh, long time)
         {
             var online = new HashSet<long>();
-            if (current != null && current.On)
+            if (hotspot != null && hotspot.On)
             {
-                var listed = new HashSet<long>(current.Peers.Select(p => p.Key));
-                long snapshotTime = current.PeerSnapshotTime == 0 ? time : current.PeerSnapshotTime;
+                var listed = new HashSet<long>(hotspot.Peers.Select(p => p.Key));
+                long snapshotTime = hotspot.PeerSnapshotTime == 0 ? time : hotspot.PeerSnapshotTime;
                 foreach (long key in windowsPeers.Except(listed))
                     observed.ForgetThrough(key, snapshotTime);
                 windowsPeers = listed;
-                var peers = new List<Peer>(current.Peers);
+                var peers = new List<Peer>(hotspot.Peers);
                 foreach (Peer peer in observed.Active(time, ObservedClients.Timeout))
                     if (!listed.Contains(peer.Key)) peers.Add(peer);
                 foreach (Peer peer in peers)
@@ -169,6 +170,7 @@ namespace Harbor
                         device = new Device { Key = peer.Key, Limit = history.NewDeviceLimit };
                         history.Devices.Add(device);
                     }
+                    if (!fresh && device.Online) continue;
                     if (!device.Online && (device.Arrival == 0 || lastSample > 0 || time - device.LastSeen > 5000))
                         device.Arrival = time * 100 + online.Count;
                     device.Online = true;
@@ -180,7 +182,7 @@ namespace Harbor
                         // ICS can retain the old address until its lease expires.
                         // Prefer the address confirmed by local neighbour discovery.
                         uint configured = AddressPool.Parse(device.FixedIp);
-                        if (current.Pool.Matches(configured, peer.Key)) device.Ip = device.FixedIp;
+                        if (hotspot.Pool.Matches(configured, peer.Key)) device.Ip = device.FixedIp;
                         else
                         {
                             uint[] confirmed = addresses.Confirmed(device.Key, true);
@@ -339,11 +341,50 @@ namespace Harbor
             if (now - lastSave >= 10000) TrySave();
         }
 
+        // Only unreadable content falls back. An I/O error must not look like lost records.
+        History Load()
+        {
+            string backup = path + ".bak";
+            History loaded;
+            if (!File.Exists(path))
+            {
+                if (!File.Exists(backup)) return new History();
+            }
+            else
+            {
+                if (TryParse(File.ReadAllText(path), out loaded)) return loaded;
+                // Moving the damaged file also stops the next save from replacing the good backup with it.
+                string damaged = path + ".bad-" + DateTime.Now.ToString("yyyyMMdd-HHmmssfff");
+                File.Move(path, damaged);
+                LoadNotice = "设备记录已损坏，原文件保留为 " + damaged + "。\n";
+            }
+            bool restored = File.Exists(backup);
+            if (!restored || !TryParse(File.ReadAllText(backup), out loaded))
+            {
+                restored = false;
+                loaded = new History();
+            }
+            LoadNotice += restored ? "已从备份恢复设备记录和规则。" : "没有可用的备份，请重新设置设备规则。";
+            return loaded;
+        }
+
+        bool TryParse(string text, out History result)
+        {
+            try { result = json.Deserialize<History>(text); }
+            catch (Exception) { result = null; }
+            return result != null && result.Devices != null && !result.Devices.Contains(null);
+        }
+
         void Save()
         {
             string temp = path + ".tmp";
-            File.WriteAllText(temp, json.Serialize(history), new UTF8Encoding(false));
-            if (File.Exists(path)) File.Replace(temp, path, null);
+            byte[] content = new UTF8Encoding(false).GetBytes(json.Serialize(history));
+            using (var file = new FileStream(temp, FileMode.Create, FileAccess.Write))
+            {
+                file.Write(content, 0, content.Length);
+                file.Flush(true);
+            }
+            if (File.Exists(path)) File.Replace(temp, path, path + ".bak");
             else File.Move(temp, path);
             saveError = "";
             lastSave = clock.ElapsedMilliseconds;

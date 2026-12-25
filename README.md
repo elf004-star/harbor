@@ -66,7 +66,7 @@ Set-Location -LiteralPath harbor
 
 - **关闭窗口**后，Harbor 会在系统托盘继续运行。双击托盘图标可重新打开面板。选择「管理设置 → 退出程序」会停止计量并解除控制。
 - Harbor 按 **MAC 地址**识别设备。首次记录某个 MAC 地址时，自动套用陌生设备的速度上限。之后可单独修改该设备的设置，重连时仍会保留。更换随机 MAC 地址会被视为陌生设备。
-- **设备记录和规则**保存在当前账户的 `%LOCALAPPDATA%\HarborHotspot\devices.json`。下次启动时会自动加载，程序退出期间的流量无法补计。
+- **设备记录和规则**保存在当前账户的 `%LOCALAPPDATA%\HarborHotspot\devices.json`。下次启动时会自动加载，程序退出期间的流量无法补计。上一次保存的内容备份在同目录的 `devices.json.bak`，记录损坏时自动从中恢复，损坏的文件另存为 `devices.json.bad-<时间>`。
 
 ## 常见问题
 
