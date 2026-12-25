@@ -192,6 +192,8 @@ namespace Harbor
                 WatchNetwork();
                 RefreshDevices();
                 timer.Start();
+                if (manager.LoadNotice != null)
+                    MessageBox.Show(this, manager.LoadNotice, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
             catch (Exception ex)
             {

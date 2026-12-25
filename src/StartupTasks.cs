@@ -71,7 +71,7 @@ namespace Harbor
             };
         }
 
-        dynamic Definition(bool hotspot)
+        internal dynamic Definition(bool hotspot)
         {
             dynamic task = scheduler.NewTask(0);
             task.Principal.UserId = sid;
@@ -90,6 +90,8 @@ namespace Harbor
                 hourly.StartBoundary = DateTime.Today.ToString("s");
                 hourly.Repetition.Interval = "PT1H";
             }
+            // The default of 7 runs below normal and would slow the panel's packet forwarding.
+            else task.Settings.Priority = 5;
             dynamic action = task.Actions.Create(ExecAction);
             action.Path = Application.ExecutablePath;
             if (hotspot) action.Arguments = Watch;

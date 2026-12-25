@@ -110,9 +110,7 @@ namespace Harbor
             }
             finally
             {
-                File.Delete(Path.Combine(dir, "devices.json"));
-                File.Delete(Path.Combine(dir, "devices.json.tmp"));
-                Directory.Delete(dir);
+                Directory.Delete(dir, true);
             }
         }
 
@@ -167,9 +165,7 @@ namespace Harbor
             }
             finally
             {
-                File.Delete(Path.Combine(dir, "devices.json"));
-                File.Delete(Path.Combine(dir, "devices.json.tmp"));
-                Directory.Delete(dir);
+                Directory.Delete(dir, true);
             }
         }
 
@@ -254,9 +250,7 @@ namespace Harbor
             }
             finally
             {
-                File.Delete(Path.Combine(dir, "devices.json"));
-                File.Delete(Path.Combine(dir, "devices.json.tmp"));
-                Directory.Delete(dir);
+                Directory.Delete(dir, true);
             }
         }
 
@@ -374,9 +368,7 @@ namespace Harbor
             }
             finally
             {
-                File.Delete(Path.Combine(dir, "devices.json"));
-                File.Delete(Path.Combine(dir, "devices.json.tmp"));
-                Directory.Delete(dir);
+                Directory.Delete(dir, true);
             }
         }
 
@@ -700,9 +692,7 @@ namespace Harbor
             }
             finally
             {
-                File.Delete(Path.Combine(dir, "devices.json"));
-                File.Delete(Path.Combine(dir, "devices.json.tmp"));
-                Directory.Delete(dir);
+                Directory.Delete(dir, true);
             }
         }
 
@@ -741,9 +731,7 @@ namespace Harbor
             }
             finally
             {
-                File.Delete(Path.Combine(dir, "devices.json"));
-                File.Delete(Path.Combine(dir, "devices.json.tmp"));
-                Directory.Delete(dir);
+                Directory.Delete(dir, true);
             }
         }
 
@@ -814,9 +802,7 @@ namespace Harbor
             }
             finally
             {
-                File.Delete(file);
-                File.Delete(file + ".tmp");
-                Directory.Delete(dir);
+                Directory.Delete(dir, true);
             }
         }
 
@@ -918,9 +904,7 @@ namespace Harbor
             }
             finally
             {
-                File.Delete(Path.Combine(dir, "devices.json"));
-                File.Delete(Path.Combine(dir, "devices.json.tmp"));
-                Directory.Delete(dir);
+                Directory.Delete(dir, true);
             }
         }
 
@@ -989,10 +973,148 @@ namespace Harbor
             }
             finally
             {
-                File.Delete(Path.Combine(dir, "devices.json"));
-                File.Delete(Path.Combine(dir, "devices.json.tmp"));
-                Directory.Delete(dir);
+                Directory.Delete(dir, true);
             }
+        }
+
+        static void CheckReadFailure()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "Harbor-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                using (var app = new Manager(dir))
+                {
+                    var hotspot = new Hotspot { On = true, Capacity = 8 };
+                    hotspot.Peers.Add(new Peer { Key = 2, Name = "", Ip = "192.0.2.2" });
+                    app.Sync(hotspot, "");
+                    app.Tick();
+                    System.Threading.Thread.Sleep(5);
+                    hotspot.Peers.Add(new Peer { Key = 4, Name = "", Ip = "" });
+                    app.Sync(hotspot, "");
+                    app.Change(DeviceEdit(2, "", 1, 5000));
+                    app.Change(new Edit { action = "slots", slots = 1, followCapacity = false, newDeviceLimit = 200 });
+                    Lane lane = app.CurrentRules.Lanes[2];
+
+                    System.Threading.Thread.Sleep(5);
+                    app.Sync(null, "temporary failure");
+                    var lanes = app.CurrentRules.Lanes;
+                    Expect(lanes.ContainsKey(2) && ReferenceEquals(lanes[2], lane),
+                        "Failed read cut off a limited device or dropped its queue");
+                    Expect(lanes[4].Kbps == 0, "Failed read let a waiting device through");
+                    Expect((bool)DeviceState(app, 2)["online"] && (string)DeviceState(app, 2)["ip"] == "192.0.2.2" &&
+                        (string)PanelState(app)["issue"] == "temporary failure", "Failed read lost the known device or its warning");
+                    app.CurrentRules.Observed.Touch(6);
+                    app.Sync(null, "temporary failure");
+                    Expect(app.CurrentRules.Lanes.ContainsKey(6) && DeviceNumber(app, 6, "limit") == 200,
+                        "Device joining during failed reads stayed blocked");
+
+                    hotspot.Peers.Reverse();
+                    app.Sync(hotspot, "");
+                    Expect(SeatKeys(PanelState(app), "granted").SequenceEqual(new long[] { 2 }),
+                        "Failed read changed which device holds the seat");
+                    app.Sync(new Hotspot { On = false }, "");
+                    app.Sync(null, "temporary failure");
+                    Expect(app.CurrentRules.Lanes.Count == 0 && !(bool)DeviceState(app, 2)["online"],
+                        "Confirmed shutdown kept devices online");
+                }
+            }
+            finally { Directory.Delete(dir, true); }
+        }
+
+        static void CheckDamagedRecords()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "Harbor-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            string file = Path.Combine(dir, "devices.json");
+            try
+            {
+                using (var app = new Manager(dir))
+                {
+                    var hotspot = new Hotspot { On = true, Capacity = 8 };
+                    hotspot.Peers.Add(new Peer { Key = 2, Name = "", Ip = "" });
+                    app.Sync(hotspot, "");
+                    app.Change(DeviceEdit(2, "kept", 1, 0));
+                }
+                foreach (var damage in new[] { new byte[0], new byte[400], new byte[] { (byte)'{', (byte)'"' } })
+                {
+                    File.WriteAllBytes(file, damage);
+                    // The second start proves that saving did not destroy the recovered records.
+                    for (int start = 0; start < 2; start++)
+                        using (var app = new Manager(dir))
+                        {
+                            Expect((string)DeviceState(app, 2)["alias"] == "kept" && DeviceNumber(app, 2, "limit") == 0,
+                                "Damaged records were not restored from the backup");
+                            Expect((app.LoadNotice != null) == (start == 0), "Recovery was not reported exactly once");
+                        }
+                }
+                Expect(Directory.GetFiles(dir, "devices.json.bad-*").Length == 3, "Damaged records were not kept");
+
+                using (File.Open(file, FileMode.Open, FileAccess.Read, FileShare.None))
+                {
+                    bool refused = false;
+                    try { using (new Manager(dir)) { } }
+                    catch (IOException) { refused = true; }
+                    Expect(refused, "A locked file was treated as damaged records");
+                }
+                File.Delete(file);
+                using (var app = new Manager(dir))
+                    Expect((string)DeviceState(app, 2)["alias"] == "kept", "Missing records ignored the backup");
+
+                File.WriteAllText(file, "{");
+                File.WriteAllText(file + ".bak", "{");
+                using (var app = new Manager(dir))
+                    Expect(((System.Collections.ICollection)PanelState(app)["devices"]).Count == 0 && app.LoadNotice != null,
+                        "Unrecoverable records prevented a fresh start");
+            }
+            finally { Directory.Delete(dir, true); }
+        }
+
+        static void CheckOversizedFrame()
+        {
+            var meter = new Meter();
+            var lane = new Lane(meter, 200);
+            int sent = 0;
+            long bytes = 0;
+            for (int ms = 0; ms <= 60000; ms += 10)
+            {
+                if (ms % 1000 == 0)
+                    foreach (int size in new[] { 3000, 100 })
+                        lane.Submit(Ticks(ms), true, size, () => { sent++; bytes += size; }, () => new byte[size]);
+                lane.Release(Ticks(ms), (frame, length, down) => { sent++; bytes += length; });
+            }
+            Expect(sent > 2, "A frame larger than the burst blocked the queue");
+            // 200 kbps for 60 s is 1,500,000 bytes, plus the burst and one frame of debt.
+            for (int ms = 60000; ms <= 120000; ms += 10)
+            {
+                lane.Submit(Ticks(ms), true, 3000, () => bytes += 3000, () => new byte[3000]);
+                lane.Release(Ticks(ms), (frame, length, down) => bytes += length);
+            }
+            Expect(bytes >= 1500000 && bytes <= 1690000 && meter.Down == bytes, "Oversized frames broke the rate limit");
+        }
+
+        static void CheckManyRecords()
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "Harbor-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                var json = new JavaScriptSerializer { MaxJsonLength = Int32.MaxValue };
+                var old = new History { Devices = Enumerable.Range(1, 12000)
+                    .Select(i => new Device { Key = 0x020000000000L + i, Name = "Phone", Ip = "192.0.2.20" }).ToList() };
+                File.WriteAllText(Path.Combine(dir, "devices.json"), json.Serialize(old));
+                using (var app = new Manager(dir))
+                    Expect(app.Snapshot(false, "").Contains(Peer.Address(0x020000000000L + 12000)), "Snapshot lost records");
+                Expect(json.Deserialize<History>(File.ReadAllText(Path.Combine(dir, "devices.json"))).Devices.Count == 12000,
+                    "Saving many records lost some");
+            }
+            finally { Directory.Delete(dir, true); }
+        }
+
+        static void CheckStartupPriority()
+        {
+            Expect((int)new StartupTasks().Definition(false).Settings.Priority == 5,
+                "The panel task runs below normal priority");
         }
 
         public static int Main()
@@ -1011,6 +1133,11 @@ namespace Harbor
                 CheckDuplicateReservations();
                 CheckReservationLeaseLifetime();
                 CheckStorage();
+                CheckReadFailure();
+                CheckDamagedRecords();
+                CheckOversizedFrame();
+                CheckManyRecords();
+                CheckStartupPriority();
                 Console.WriteLine("Seats, pacing, persistence and device identity passed");
                 return 0;
             }
