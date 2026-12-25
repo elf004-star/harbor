@@ -1111,10 +1111,11 @@ namespace Harbor
             finally { Directory.Delete(dir, true); }
         }
 
-        static void CheckStartupPriority()
+        static void CheckPanelTask()
         {
-            Expect((int)new StartupTasks().Definition(false).Settings.Priority == 5,
-                "The panel task runs below normal priority");
+            var task = new StartupTasks().Definition(false);
+            Expect((int)task.Settings.Priority == 5, "The panel task runs below normal priority");
+            Expect((string)task.Actions[1].Arguments == "--background", "The panel task opens a window at logon");
         }
 
         public static int Main()
@@ -1137,7 +1138,7 @@ namespace Harbor
                 CheckDamagedRecords();
                 CheckOversizedFrame();
                 CheckManyRecords();
-                CheckStartupPriority();
+                CheckPanelTask();
                 Console.WriteLine("Seats, pacing, persistence and device identity passed");
                 return 0;
             }

@@ -58,13 +58,14 @@ namespace Harbor
                 catch (Exception) { Environment.ExitCode = 1; }
                 return;
             }
+            bool background = options.Length == 1 && options[0] == StartupTasks.Background;
             SetProcessDpiAwarenessContext(new IntPtr(-4));
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             bool first;
             using (var show = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEvent, out first))
             {
-                if (!first) { show.Set(); return; }
+                if (!first) { if (!background) show.Set(); return; }
                 try
                 {
                     Directory.CreateDirectory(Loader);
@@ -78,18 +79,18 @@ namespace Harbor
                             return Assembly.Load(Resource(name + ".dll"));
                         return null;
                     };
-                    Start(show);
+                    Start(show, background);
                 }
                 catch (Exception ex) { MessageBox.Show(ex.Message, "热点管家", MessageBoxButtons.OK, MessageBoxIcon.Error); }
             }
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-        static void Start(EventWaitHandle show)
+        static void Start(EventWaitHandle show, bool background)
         {
             CoreWebView2Environment.SetLoaderDllFolderPath(Loader);
             using (var monitor = new Manager(Data))
-            using (var window = new PanelWindow(monitor, show))
+            using (var window = new PanelWindow(monitor, show, background))
                 Application.Run(window);
         }
     }
@@ -102,13 +103,15 @@ namespace Harbor
         readonly NotifyIcon tray = new NotifyIcon();
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 1000 };
         volatile bool closing;
+        bool background;
         bool reading, refreshAgain, ready, notified, watchingNetwork;
         int ticks, networkRefreshQueued;
 
-        public PanelWindow(Manager manager, EventWaitHandle show)
+        public PanelWindow(Manager manager, EventWaitHandle show, bool background)
         {
             this.manager = manager;
             this.show = show;
+            this.background = background;
             Text = "热点管家";
             Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             BackColor = Color.FromArgb(245, 247, 249);
@@ -156,6 +159,28 @@ namespace Harbor
             };
         }
 
+        // Application.Run always shows its main form. In the background, meter without
+        // a window and leave WebView2 unloaded until the panel is first opened.
+        protected override void SetVisibleCore(bool value)
+        {
+            if (background)
+            {
+                background = false;
+                if (!IsHandleCreated) CreateHandle();
+                StartMetering();
+                return;
+            }
+            base.SetVisibleCore(value);
+        }
+
+        void StartMetering()
+        {
+            if (timer.Enabled) return;
+            WatchNetwork();
+            RefreshDevices();
+            timer.Start();
+        }
+
         void Quit() { closing = true; Close(); }
 
         void Restore()
@@ -189,9 +214,7 @@ namespace Harbor
                     if (ready) Send(false, "");
                 };
                 core.NavigateToString(App.Page());
-                WatchNetwork();
-                RefreshDevices();
-                timer.Start();
+                StartMetering();
                 if (manager.LoadNotice != null)
                     MessageBox.Show(this, manager.LoadNotice, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }

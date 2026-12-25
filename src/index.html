@@ -118,8 +118,9 @@
         <button type="button" id="takeOver">改用 Harbor</button>
       </div>
       <label class="switchLine">登录后自动启动管理面板
-        <input type="checkbox" role="switch" id="autoPanel" disabled>
+        <input type="checkbox" role="switch" id="autoPanel" aria-describedby="panelHint" disabled>
       </label>
+      <p class="hint" id="panelHint">登录后在系统托盘静默运行，不弹出窗口。双击托盘图标打开面板。</p>
       <p class="hint" id="startupStatus" role="status" hidden></p>
     </div>
     <div class="settingsInfo">

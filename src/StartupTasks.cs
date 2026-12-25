@@ -11,6 +11,7 @@ namespace Harbor
     internal sealed class StartupTasks
     {
         public const string Watch = "--hotspot";
+        public const string Background = "--background";
         public const string DisableLegacy = "--disable-legacy-hotspot";
         const string LegacyName = "MobileHotspotWatchdog";
         const int InteractiveToken = 3, CreateOrUpdate = 6;
@@ -94,7 +95,7 @@ namespace Harbor
             else task.Settings.Priority = 5;
             dynamic action = task.Actions.Create(ExecAction);
             action.Path = Application.ExecutablePath;
-            if (hotspot) action.Arguments = Watch;
+            action.Arguments = hotspot ? Watch : Background;
             return task;
         }
 
